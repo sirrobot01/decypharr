@@ -32,10 +32,10 @@
                     <button id="runNowBtn" class="btn btn-primary btn-sm w-full sm:w-auto">
                         <i class="bi bi-play-fill mr-1"></i>Run
                     </button>
-                    <button id="viewBrokenBtn" class="btn btn-outline btn-sm w-full sm:w-auto"
-                            title="See broken entries and their files">
-                        <i class="bi bi-bug mr-1"></i>View broken
-                        <span id="brokenCountBadge" class="badge badge-error badge-sm ml-1 hidden">0</span>
+                    <button id="viewHealthBtn" class="btn btn-outline btn-sm w-full sm:w-auto"
+                            title="See entries by health status">
+                        <i class="bi bi-list-ul mr-1"></i>View entries
+                        <span id="brokenCountBadge" class="badge badge-error badge-sm ml-1 hidden" title="Broken entries">0</span>
                     </button>
                     <button id="fixBrokenBtn" class="btn btn-error btn-outline btn-sm w-full sm:w-auto"
                             title="Trigger Arr delete + re-search on currently broken entries">
@@ -301,17 +301,24 @@
     </form>
 </dialog>
 
-<!-- Broken entries modal -->
-<dialog id="brokenModal" class="modal">
+<!-- Entry health modal -->
+<dialog id="healthModal" class="modal">
     <div class="modal-box max-w-6xl">
         <form method="dialog">
             <button class="btn btn-sm btn-circle btn-ghost absolute right-3 top-3" aria-label="Close">✕</button>
         </form>
         <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4 pr-10">
             <h3 class="font-bold text-lg flex items-center gap-2">
-                <i class="bi bi-bug text-error"></i>Broken entries
-                <span id="brokenModalCount" class="badge badge-error badge-sm">0</span>
+                <i class="bi bi-list-ul"></i>Entry health
+                <span id="healthModalCount" class="badge badge-neutral badge-sm">0</span>
             </h3>
+            <label class="flex items-center gap-2" for="healthStatusFilter">
+                Status
+                <select id="healthStatusFilter" class="select select-sm">
+                    <option value="broken">Broken</option>
+                    <option value="unknown">Unknown</option>
+                </select>
+            </label>
         </div>
         <div class="overflow-x-auto">
             <table class="table table-hover">
@@ -328,16 +335,15 @@
                     <th class="text-right">Actions</th>
                 </tr>
                 </thead>
-                <tbody id="brokenTableBody"></tbody>
+                <tbody id="healthTableBody"></tbody>
             </table>
-            <div id="noBrokenMessage" class="text-center py-12 hidden text-base-content/70">
-                <i class="bi bi-check2-circle text-3xl block mb-2 text-success"></i>
+            <div id="healthListMessage" class="text-center py-12 hidden text-base-content/70" role="status">
                 No broken entries.
             </div>
         </div>
-        <div id="brokenPaginationBar" class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 mt-2 border-t border-base-200 hidden">
-            <div id="brokenPaginationInfo" class="text-xs opacity-70"></div>
-            <div id="brokenPaginationControls" class="join"></div>
+        <div id="healthPaginationBar" class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 mt-2 border-t border-base-200 hidden">
+            <div id="healthPaginationInfo" class="text-xs opacity-70"></div>
+            <div id="healthPaginationControls" class="join"></div>
         </div>
     </div>
     <form method="dialog" class="modal-backdrop">
