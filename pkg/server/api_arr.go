@@ -9,6 +9,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr/reacquire"
 )
@@ -128,6 +129,10 @@ func (s *Server) handleArrReacquire(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRefreshArrIndex(w http.ResponseWriter, _ *http.Request) {
 	if s.manager.ArrService() == nil {
 		s.sendJSONError(w, "Arr reacquisition service is not available", http.StatusServiceUnavailable)
+		return
+	}
+	if config.Get().DisableArrIndexing {
+		s.sendJSONError(w, "Arr binding indexing is disabled in settings", http.StatusServiceUnavailable)
 		return
 	}
 	if !s.manager.RefreshArrIndex() {

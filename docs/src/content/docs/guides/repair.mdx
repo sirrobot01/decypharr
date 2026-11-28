@@ -213,6 +213,12 @@ Each entry row carries a health badge whose colour reflects the current status (
 
 The badges flip live during a sweep — entries move through `repairing → healthy/broken` as the workers report results, without needing to refresh after the run finishes.
 
+## Arr binding indexing
+
+Decypharr indexes Sonarr and Radarr libraries to match managed files with their Arr entries for reacquisition. To avoid the indexer's library scans, turn on **Disable Arr Binding Indexing** in **Config → Repair** or set `"disable_arr_indexing": true` in `config.json`. Indexing is enabled by default. Changing the setting requires a Decypharr restart.
+
+While disabled, startup scans, indexing after downloads, and manual index refreshes are unavailable. Stored bindings remain available for reacquisition while valid. Entries without a valid binding cannot be automatically reacquired through the binding index. The repair sweep has its own settings and can still query the selected Arrs.
+
 ## Per-Arr skips
 
 Disable repair for specific Arrs:

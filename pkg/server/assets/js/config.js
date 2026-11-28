@@ -149,6 +149,7 @@ class ConfigManager {
 
         // Load repair config
         this.populateRepairSettings(config.repair, config.arrs);
+        document.getElementById('disable_arr_indexing').checked = !!config.disable_arr_indexing;
 
         // Load hearsay config
         this.populateHearsaySettings(config.hearsay);
@@ -1458,6 +1459,7 @@ class ConfigManager {
 
             // Collect repair config
             repair: this.collectRepairConfig(),
+            disable_arr_indexing: document.getElementById('disable_arr_indexing').checked,
 
             // Collect STRM config
             strm: this.collectStrmConfig(),

@@ -305,7 +305,8 @@ type Config struct {
 	Retries      int    `json:"retries,omitempty"`
 	SkipAutoMove bool   `json:"skip_auto_move,omitempty"`
 
-	Repair RepairConfig `json:"repair,omitzero"`
+	Repair             RepairConfig `json:"repair,omitzero"`
+	DisableArrIndexing bool         `json:"disable_arr_indexing,omitempty"`
 
 	Strm Strm `json:"strm,omitzero"`
 

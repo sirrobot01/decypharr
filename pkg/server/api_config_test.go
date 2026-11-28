@@ -87,6 +87,33 @@ func TestMergeConfigUpdateAllowsExplicitClear(t *testing.T) {
 	}
 }
 
+func TestMergeConfigUpdateArrIndexOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		update      string
+		wasDisabled bool
+		disabled    bool
+		restart     bool
+	}{
+		{"default or older config", `{}`, false, false, false},
+		{"disable", `{"disable_arr_indexing":true}`, false, true, true},
+		{"unrelated update", `{"max_download_speed":"10MB"}`, true, true, false},
+		{"reenable", `{"disable_arr_indexing":false}`, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := config.Config{DisableArrIndexing: tc.wasDisabled}
+			next, err := mergeConfigUpdate(&current, strings.NewReader(tc.update))
+			if err != nil {
+				t.Fatal(err)
+			}
+			restart := current.RequiresRestart(&next)
+			if next.DisableArrIndexing != tc.disabled || restart != tc.restart {
+				t.Fatalf("disabled = %t, restart = %t; want %t, %t", next.DisableArrIndexing, restart, tc.disabled, tc.restart)
+			}
+		})
+	}
+}
+
 func TestConfigHandlersUseSnapshots(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
