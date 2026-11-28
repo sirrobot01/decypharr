@@ -80,6 +80,9 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 	var nonRARFiles []sevenzip.FileInfo
 
 	for _, file := range fileList {
+		if file.Encrypted {
+			return nil, fmt.Errorf("7z file %q has encrypted contents, which are not supported", file.Name)
+		}
 		if isRARFile(file.Name) {
 			rarFiles = append(rarFiles, file)
 		} else {
