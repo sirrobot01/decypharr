@@ -82,6 +82,10 @@ variables:
 
 `max_download_speed` is a speed cap in bytes per second for all downloads. The cap applies to debrid and usenet, and to streams and imports. For example, `10MB` is 10 MB per second (80 Mbit/s). The cap also counts usenet reads that a player waits for, but these reads do not wait. Read-ahead waits for them. Leave it empty for no cap. A change applies without a restart.
 
+Enable **Relative Symlinks** in the download settings or set `"relative_symlinks": true` in `config.json` to create new download symlinks relative to their containing directory. The default is `false`. Existing links keep their targets. A target on a different Windows drive uses an absolute path.
+
+To use the links from both Docker and the host, keep the same relative directory layout between the download directory and the mount. For example, mount a common parent containing both directories. Sonarr and Radarr can rewrite a symlink to an absolute path when importing it into another directory, so links in their final libraries may still depend on the container paths.
+
 ## Debrid Providers
 
 Array of Debrid services:

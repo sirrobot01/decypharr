@@ -227,6 +227,19 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 }
 
 func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, entry *storage.Entry, files []*storage.File, mountPath string, symlinkDir string) ([]string, error) {
+	var relativeBase string
+	if config.Get().RelativeSymlinks {
+		// Relative link targets resolve from the actual directory containing the link.
+		dir, err := filepath.EvalSymlinks(symlinkDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve symlink directory: %w", err)
+		}
+		relativeBase, err = filepath.Abs(dir)
+		if err != nil {
+			return nil, fmt.Errorf("get absolute symlink directory: %w", err)
+		}
+	}
+
 	remainingFiles := make(map[string]*storage.File, len(files))
 	for _, file := range files {
 		remainingFiles[file.Name] = file
@@ -262,8 +275,19 @@ func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, ent
 
 			if file, exists := remainingFiles[entryName]; exists {
 				fileSymlinkPath := filepath.Join(symlinkDir, file.Name)
-				if err := os.Symlink(fullPath, fileSymlinkPath); err != nil && !os.IsExist(err) {
-					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, fullPath, err)
+				target := fullPath
+				if relativeBase != "" {
+					absolute, err := filepath.Abs(fullPath)
+					if err != nil {
+						return fmt.Errorf("get absolute symlink target: %w", err)
+					}
+					target = absolute
+					if relative, err := filepath.Rel(relativeBase, absolute); err == nil {
+						target = relative
+					}
+				}
+				if err := os.Symlink(target, fileSymlinkPath); err != nil && !os.IsExist(err) {
+					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, target, err)
 				}
 				filePaths = append(filePaths, fileSymlinkPath)
 				delete(remainingFiles, entryName)
