@@ -8,7 +8,7 @@ class RepairManager {
         this.api = `${window.urlBase}api`;
         this.statusTimer = null;
         this.activeRunId = null;
-        this.brokenState = {items: [], page: 1, pageSize: 25};
+        this.healthState = {status: 'broken', items: [], page: 1, pageSize: 25, request: 0};
         this.repairConfig = {};
         this.latestStatus = {};
         this.bind();
@@ -21,7 +21,13 @@ class RepairManager {
         $('stopRunBtn')?.addEventListener('click', () => this.stopRun());
         $('fixBrokenBtn')?.addEventListener('click', () => this.fixBroken());
         $('clearStateBtn')?.addEventListener('click', () => this.openClearStateModal());
-        $('viewBrokenBtn')?.addEventListener('click', () => this.openBrokenModal());
+        $('viewHealthBtn')?.addEventListener('click', () => this.openHealthModal());
+        $('healthStatusFilter')?.addEventListener('change', (e) => {
+            this.healthState.status = e.target.value;
+            this.healthState.page = 1;
+            this.renderHealthEntries([], `Loading ${e.target.value} entries...`);
+            this.loadHealthEntries();
+        });
         $('refreshHistoryBtn')?.addEventListener('click', () => this.loadHistory());
         $('clearHistoryBtn')?.addEventListener('click', () => this.clearHistory());
         $('runRepairForm')?.addEventListener('submit', (e) => {
@@ -84,11 +90,11 @@ class RepairManager {
         }
     }
 
-    openBrokenModal() {
-        const modal = document.getElementById('brokenModal');
+    openHealthModal() {
+        const modal = document.getElementById('healthModal');
         if (!modal) return;
         // Fetch fresh data on every open.
-        this.loadBroken();
+        this.loadHealthEntries();
         if (typeof modal.showModal === 'function') {
             modal.showModal();
         } else {
@@ -96,8 +102,8 @@ class RepairManager {
         }
     }
 
-    isBrokenModalOpen() {
-        const modal = document.getElementById('brokenModal');
+    isHealthModalOpen() {
+        const modal = document.getElementById('healthModal');
         return !!(modal && modal.open);
     }
 
@@ -107,8 +113,6 @@ class RepairManager {
             badge.textContent = n;
             badge.classList.toggle('hidden', n === 0);
         }
-        const modalCount = document.getElementById('brokenModalCount');
-        if (modalCount) modalCount.textContent = n;
     }
 
     async loadArrs() {
@@ -299,7 +303,7 @@ class RepairManager {
             if (!res.ok) throw new Error((data && (data.error || data.message)) || text || `HTTP ${res.status}`);
             document.getElementById('clearStateModal')?.close?.();
             this.toast(`Cleared ${data?.cleared ?? 0} repair state entr${data?.cleared === 1 ? 'y' : 'ies'}`, 'success');
-            await Promise.all([this.loadStatus(), this.loadBroken()]);
+            await Promise.all([this.loadStatus(), this.loadHealthEntries()]);
         } catch (e) {
             this.toast(`Clear failed: ${e.message}`, 'error');
             if (error) {
@@ -350,12 +354,12 @@ class RepairManager {
         const isRunning = !!(status && status.active_run);
         const wasRunning = this.wasRunning === true;
         this.wasRunning = isRunning;
-        // Run ended → refresh history. Only refetch the broken modal contents
+        // Run ended → refresh history. Only refetch the entry health modal
         // when it's actually open; the count badge is already updated from
         // status.health_counts on every poll.
         if (wasRunning && !isRunning) {
             this.loadHistory();
-            if (this.isBrokenModalOpen()) this.loadBroken();
+            if (this.isHealthModalOpen()) this.loadHealthEntries();
         }
         if (this.statusTimer) {
             clearTimeout(this.statusTimer);
@@ -380,15 +384,16 @@ class RepairManager {
             line.textContent = `Repair enabled · next scheduled run: ${next}`;
         }
 
-        const brokenCount = (status.health_counts || {}).broken || 0;
+        const counts = status.health_counts || {};
+        const brokenCount = counts.broken || 0;
         this.updateBrokenCount(brokenCount);
         const fix = document.getElementById('fixBrokenBtn');
         if (fix) fix.disabled = !!status.active_run || brokenCount === 0;
         const clear = document.getElementById('clearStateBtn');
         if (clear) clear.disabled = !!status.active_run;
-        const view = document.getElementById('viewBrokenBtn');
-        if (view) view.disabled = brokenCount === 0;
-        this.updateClearStateCounts(status.health_counts || {});
+        const view = document.getElementById('viewHealthBtn');
+        if (view) view.disabled = brokenCount === 0 && !counts.unknown;
+        this.updateClearStateCounts(counts);
 
         if (status.active_run) {
             stop.disabled = false;
@@ -411,7 +416,6 @@ class RepairManager {
             document.getElementById('activeRunStarted').textContent = '-';
         }
 
-        const counts = status.health_counts || {};
         const order = ['healthy', 'broken', 'repairing', 'stale', 'unknown', 'unsupported'];
         grid.innerHTML = '';
         for (const key of order) {
@@ -481,17 +485,27 @@ class RepairManager {
         }
     }
 
-    async loadBroken() {
+    async loadHealthEntries() {
+        const {status} = this.healthState;
+        const request = ++this.healthState.request;
         try {
-            const list = await this.fetchJSON(`${this.api}/repair/health?status=broken`);
-            this.renderBroken(list || []);
+            const list = await this.fetchJSON(`${this.api}/repair/health?status=${encodeURIComponent(status)}`);
+            if (request !== this.healthState.request) return;
+            const entries = list || [];
+            if (status === 'broken') this.updateBrokenCount(entries.length);
+            this.renderHealthEntries(entries);
         } catch (e) {
-            console.error('Failed to load broken entries', e);
+            if (request !== this.healthState.request) return;
+            console.error('Failed to load entry health', e);
+            this.renderHealthEntries([], `Could not load ${status} entries.`);
         }
     }
 
-    renderBroken(entries) {
-        this.updateBrokenCount(entries.length);
+    renderHealthEntries(entries, message = `No ${this.healthState.status} entries.`) {
+        const modalCount = document.getElementById('healthModalCount');
+        if (modalCount) modalCount.textContent = entries.length;
+        const empty = document.getElementById('healthListMessage');
+        if (empty) empty.textContent = message;
 
         // Sort: most recently failed first, then by name.
         entries.sort((a, b) => {
@@ -501,24 +515,24 @@ class RepairManager {
             return (a.entry_name || '').localeCompare(b.entry_name || '');
         });
 
-        this.brokenState.items = entries;
+        this.healthState.items = entries;
         // Clamp current page so a shrinking list doesn't strand the user on an empty page.
-        const totalPages = Math.max(1, Math.ceil(entries.length / this.brokenState.pageSize));
-        if (this.brokenState.page > totalPages) this.brokenState.page = totalPages;
-        if (this.brokenState.page < 1) this.brokenState.page = 1;
-        this.renderBrokenPage();
+        const totalPages = Math.max(1, Math.ceil(entries.length / this.healthState.pageSize));
+        if (this.healthState.page > totalPages) this.healthState.page = totalPages;
+        if (this.healthState.page < 1) this.healthState.page = 1;
+        this.renderHealthPage();
     }
 
-    renderBrokenPage() {
-        const tbody = document.getElementById('brokenTableBody');
-        const empty = document.getElementById('noBrokenMessage');
+    renderHealthPage() {
+        const tbody = document.getElementById('healthTableBody');
+        const empty = document.getElementById('healthListMessage');
         if (!tbody) return;
         tbody.innerHTML = '';
 
-        const {items, page, pageSize} = this.brokenState;
+        const {items, page, pageSize} = this.healthState;
         if (!items.length) {
             empty?.classList.remove('hidden');
-            this.renderBrokenPagination();
+            this.renderHealthPagination();
             return;
         }
         empty?.classList.add('hidden');
@@ -527,13 +541,14 @@ class RepairManager {
         const slice = items.slice(start, start + pageSize);
 
         for (const h of slice) {
-            const rowId = `broken-row-${this.slug(h.entry_name)}`;
+            const rowId = `health-row-${this.slug(h.entry_name)}`;
             const fileCount = h.file_count ?? 0;
             const brokenCount = h.broken_count ?? (h.broken_files?.length ?? 0);
             const lastChecked = h.last_checked_at ? new Date(h.last_checked_at).toLocaleString() : '-';
             const lastRepair = h.last_repair_at ? new Date(h.last_repair_at).toLocaleString() : '-';
             const reason = h.failure_reason || '-';
 
+            const broken = this.healthState.status === 'broken';
             const tr = document.createElement('tr');
             tr.className = 'cursor-pointer hover:bg-base-200';
             tr.innerHTML = `
@@ -548,12 +563,12 @@ class RepairManager {
                 <td class="text-xs">${lastChecked}</td>
                 <td class="text-xs">${lastRepair}</td>
                 <td class="text-right whitespace-nowrap">
-                    <button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escape(h.entry_name)}">
+                    ${broken ? `<button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escape(h.entry_name)}">
                         <i class="bi bi-search-heart"></i>
                     </button>
                     <button class="btn btn-xs btn-error btn-outline" data-action="fix" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Fix ${this.escape(h.entry_name)}">
                         <i class="bi bi-bandaid"></i>
-                    </button>
+                    </button>` : '-'}
                 </td>
             `;
             tbody.appendChild(tr);
@@ -585,16 +600,16 @@ class RepairManager {
                 this.fixOne(h.entry_name);
             });
         }
-        this.renderBrokenPagination();
+        this.renderHealthPagination();
     }
 
-    renderBrokenPagination() {
-        const bar = document.getElementById('brokenPaginationBar');
-        const info = document.getElementById('brokenPaginationInfo');
-        const controls = document.getElementById('brokenPaginationControls');
+    renderHealthPagination() {
+        const bar = document.getElementById('healthPaginationBar');
+        const info = document.getElementById('healthPaginationInfo');
+        const controls = document.getElementById('healthPaginationControls');
         if (!bar || !info || !controls) return;
 
-        const {items, page, pageSize} = this.brokenState;
+        const {items, page, pageSize} = this.healthState;
         const total = items.length;
         if (total === 0) {
             bar.classList.add('hidden');
@@ -613,25 +628,25 @@ class RepairManager {
         }
 
         let html = `<button class="join-item btn btn-sm ${page === 1 ? 'btn-disabled' : ''}"
-                            onclick="window.repairManager.goToBrokenPage(${page - 1})">«</button>`;
+                            onclick="window.repairManager.goToHealthPage(${page - 1})">«</button>`;
         for (let i = 1; i <= totalPages; i++) {
             if (i === 1 || i === totalPages || (i >= page - 2 && i <= page + 2)) {
                 html += `<button class="join-item btn btn-sm ${i === page ? 'btn-active' : ''}"
-                                onclick="window.repairManager.goToBrokenPage(${i})">${i}</button>`;
+                                onclick="window.repairManager.goToHealthPage(${i})">${i}</button>`;
             } else if (i === page - 3 || i === page + 3) {
                 html += `<button class="join-item btn btn-sm btn-disabled">…</button>`;
             }
         }
         html += `<button class="join-item btn btn-sm ${page === totalPages ? 'btn-disabled' : ''}"
-                         onclick="window.repairManager.goToBrokenPage(${page + 1})">»</button>`;
+                         onclick="window.repairManager.goToHealthPage(${page + 1})">»</button>`;
         controls.innerHTML = html;
     }
 
-    goToBrokenPage(p) {
-        const totalPages = Math.max(1, Math.ceil(this.brokenState.items.length / this.brokenState.pageSize));
-        if (p < 1 || p > totalPages || p === this.brokenState.page) return;
-        this.brokenState.page = p;
-        this.renderBrokenPage();
+    goToHealthPage(p) {
+        const totalPages = Math.max(1, Math.ceil(this.healthState.items.length / this.healthState.pageSize));
+        if (p < 1 || p > totalPages || p === this.healthState.page) return;
+        this.healthState.page = p;
+        this.renderHealthPage();
     }
 
     renderBrokenFiles(files) {
@@ -672,7 +687,7 @@ class RepairManager {
             if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
             this.toast(`Recheck started for ${name}`, 'success');
             // Recheck flips the entry to repairing; refresh shortly so the row updates.
-            setTimeout(() => { this.loadBroken(); this.loadStatus(); }, 800);
+            setTimeout(() => { this.loadHealthEntries(); this.loadStatus(); }, 800);
         } catch (e) {
             this.toast(`Recheck failed: ${e.message}`, 'error');
         }
