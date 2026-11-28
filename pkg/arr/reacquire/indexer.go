@@ -50,11 +50,12 @@ type indexRequest struct {
 }
 
 type Indexer struct {
-	arrs        *arr.Service
-	catalog     ManagedCatalog
-	writer      bindingWriter
-	managedRoot string
-	logger      zerolog.Logger
+	arrs          *arr.Service
+	catalog       ManagedCatalog
+	writer        bindingWriter
+	managedRoot   string
+	manualRefresh bool
+	logger        zerolog.Logger
 
 	wake               chan struct{}
 	queue              []indexRequest
@@ -87,16 +88,17 @@ var targetedIndexBackoff = [...]time.Duration{
 // NewIndexer builds the indexer. managedRoot is the mount directory that holds
 // every entry folder; library symlinks that point outside it are not managed by
 // Decypharr and are skipped.
-func NewIndexer(arrs *arr.Service, catalog ManagedCatalog, writer bindingWriter, managedRoot string) *Indexer {
+func NewIndexer(arrs *arr.Service, catalog ManagedCatalog, writer bindingWriter, managedRoot string, manualRefresh bool) *Indexer {
 	return &Indexer{
-		arrs:        arrs,
-		catalog:     catalog,
-		writer:      writer,
-		managedRoot: managedRoot,
-		logger:      logger.New("arr-indexer"),
-		wake:        make(chan struct{}, 1),
-		pending:     make(map[string]struct{}),
-		covered:     make(map[string]uint64),
+		arrs:          arrs,
+		catalog:       catalog,
+		writer:        writer,
+		managedRoot:   managedRoot,
+		manualRefresh: manualRefresh,
+		logger:        logger.New("arr-indexer"),
+		wake:          make(chan struct{}, 1),
+		pending:       make(map[string]struct{}),
+		covered:       make(map[string]uint64),
 	}
 }
 
@@ -121,7 +123,9 @@ func (i *Indexer) Start(ctx context.Context) error {
 	i.cancel = cancel
 	i.mu.Unlock()
 	i.wg.Go(func() { i.run(workerCtx) })
-	i.Refresh()
+	if !i.manualRefresh {
+		i.Refresh()
+	}
 	return nil
 }
 
@@ -367,7 +371,7 @@ func (i *Indexer) markCovered(arrName string, version uint64) {
 //
 // A targeted request never widens itself to the whole library. If history does
 // not name the media or targeted reads keep failing, the retry is eventually
-// promoted to a coalesced authoritative refresh for that Arr.
+// promoted to a coalesced authoritative refresh unless full refresh is manual.
 func (i *Indexer) libraryFor(ctx context.Context, instance arr.Arr, request indexRequest, managed []ManagedFile) ([]arr.LibraryFile, error) {
 	if request.entryID == "" {
 		return i.arrs.LibraryFiles(ctx, instance.Name)
@@ -423,7 +427,9 @@ func (i *Indexer) retryTargeted(ctx context.Context, request indexRequest) {
 		i.retry(ctx, request, targetedIndexBackoff[request.attempt])
 		return
 	}
-	i.enqueue(indexRequest{arrName: request.arrName})
+	if !i.manualRefresh {
+		i.enqueue(indexRequest{arrName: request.arrName})
+	}
 }
 
 func (i *Indexer) reconcile(ctx context.Context, instance arr.Arr, request indexRequest, managed []ManagedFile) (matchStats, error) {

@@ -454,6 +454,12 @@ See the [Health Checker & Repair guide](../repair/) for the full model, API, and
 
 ## Arr Configuration
 
+### Full-library indexing
+
+Set `"manual_arr_index_refresh": true` at the top level of `config.json` and restart Decypharr to run full-library indexing only when requested. This skips the startup scan and the full-library fallback after targeted indexing fails. Targeted indexing after imports continues to run. Use **Refresh index** on the Arr Reacquire page to update existing bindings or index a library for the first time. Repair and reacquisition that rely on those bindings may have incomplete results until you refresh.
+
+The default is `false`, which keeps automatic full-library indexing enabled.
+
 ```json
 {
   "arrs": [

@@ -317,7 +317,7 @@ func (m *Manager) initArrServices() {
 	}
 	m.arrService = service
 	m.arrIndexer = reacquire.NewIndexer(m.arr, managedArrCatalog{storage: m.storage, logger: m.logger}, service,
-		filepath.Join(m.config.Mount.MountPath, EntryAllFolder))
+		filepath.Join(m.config.Mount.MountPath, EntryAllFolder), m.config.ManualArrIndexRefresh)
 	m.SetArrRecovery(service)
 }
 
