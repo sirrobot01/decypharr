@@ -300,6 +300,7 @@ type Config struct {
 	CustomFolders         map[string]CustomFolders `json:"custom_folders,omitempty"` // Deprecated: migrated to VirtualFolders.
 	VirtualFolders        []VirtualFolder          `json:"virtual_folders,omitempty"`
 	DefaultDownloadAction DownloadAction           `json:"default_download_action,omitempty"`
+	ManualArrIndexRefresh bool                     `json:"manual_arr_index_refresh,omitempty"`
 
 	RefreshDirs  string `json:"refresh_dirs,omitempty"`
 	Retries      int    `json:"retries,omitempty"`
