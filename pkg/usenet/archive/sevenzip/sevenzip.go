@@ -107,7 +107,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 
 	b := buf{b: header}
 	if b.u8() != idHeader {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 	}
 	id := b.u8()
 	if id == idArchiveProperties {
@@ -132,7 +132,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 		id = b.u8()
 	}
 	if id != idEnd {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 	}
 	if b.err != nil {
 		if encrypted {

@@ -70,13 +70,9 @@ type buf struct {
 	err error
 }
 
-func (b *buf) fail() {
-	b.b, b.err = nil, errCorrupt
-}
-
 func (b *buf) take(n uint64) []byte {
 	if n > uint64(len(b.b)) {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return nil
 	}
 	p := b.b[:n]
@@ -86,7 +82,7 @@ func (b *buf) take(n uint64) []byte {
 
 func (b *buf) u8() byte {
 	if len(b.b) == 0 {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return 0
 	}
 	c := b.b[0]
@@ -115,7 +111,7 @@ func (b *buf) number() uint64 {
 func (b *buf) count() int {
 	n := b.number()
 	if n > uint64(len(b.b)) {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return 0
 	}
 	return int(n)
@@ -170,7 +166,7 @@ func (b *buf) readStreams() streams {
 			case idCRC:
 				b.digests(len(s.packSizes))
 			default:
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 			}
 		}
 		id = b.u8()
@@ -178,32 +174,32 @@ func (b *buf) readStreams() streams {
 
 	if id == idUnpackInfo {
 		if b.u8() != idFolder {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 		}
 		s.folders = make([]folder, b.count())
 		if b.u8() != 0 {
 			// The folders live in another stream; 7-Zip never writes this.
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 		}
 		for i := range s.folders {
 			s.folders[i] = b.readFolder()
 		}
 		if b.u8() != idCodersUnpackSize || b.err != nil {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 			return s
 		}
 		for i := range s.folders {
 			f := &s.folders[i]
 			for j := range f.sizes {
 				if f.sizes[j] = b.number(); f.sizes[j] > math.MaxInt64 {
-					b.fail()
+					b.b, b.err = nil, errCorrupt
 				}
 			}
 			f.size = f.sizes[f.mainOut]
 		}
 		for id = b.u8(); id != idEnd; id = b.u8() {
 			if id != idCRC {
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				break
 			}
 			defined, crcs := b.digests(len(s.folders))
@@ -232,7 +228,7 @@ func (b *buf) readStreams() streams {
 			}
 			// Every file but the last of each folder has its size written.
 			if sizes > len(b.b) {
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				return s
 			}
 			id = b.u8()
@@ -242,14 +238,14 @@ func (b *buf) readStreams() streams {
 				continue
 			}
 			if n > 1 && id != idSize {
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				return s
 			}
 			size := s.folders[i].size
 			for range n - 1 {
 				v := b.number()
 				if v > size {
-					b.fail()
+					b.b, b.err = nil, errCorrupt
 					return s
 				}
 				s.subSizes = append(s.subSizes, v)
@@ -262,7 +258,7 @@ func (b *buf) readStreams() streams {
 		}
 		for ; id != idEnd; id = b.u8() {
 			if id != idCRC {
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				break
 			}
 			// Folders with one file and a folder CRC have no file CRC.
@@ -277,7 +273,7 @@ func (b *buf) readStreams() streams {
 		id = b.u8()
 	}
 	if id != idEnd {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 	}
 	return s
 }
@@ -286,7 +282,7 @@ func (b *buf) readFolder() folder {
 	var f folder
 	n := b.count()
 	if n == 0 || n > maxFolderStreams {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return f
 	}
 	f.coders = make([]coder, n)
@@ -296,7 +292,7 @@ func (b *buf) readFolder() folder {
 		flags := b.u8()
 		// Bit 7 marks alternative methods, which 7-Zip never supported.
 		if flags&0x80 != 0 || flags&0x0f > 8 {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 			return f
 		}
 		for _, x := range b.take(uint64(flags & 0x0f)) {
@@ -312,12 +308,12 @@ func (b *buf) readFolder() folder {
 		numIn += c.numIn
 		numOut += c.numOut
 		if numIn > maxFolderStreams || numOut > maxFolderStreams {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 			return f
 		}
 	}
 	if numOut == 0 || b.err != nil {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return f
 	}
 
@@ -327,7 +323,7 @@ func (b *buf) readFolder() folder {
 		if p.in >= numIn || p.out >= numOut || slices.ContainsFunc(f.bindPairs[:i], func(q bindPair) bool {
 			return q.in == p.in || q.out == p.out
 		}) {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 			return f
 		}
 		f.bindPairs[i] = p
@@ -335,7 +331,7 @@ func (b *buf) readFolder() folder {
 
 	numPacked := numIn - len(f.bindPairs)
 	if numPacked < 1 {
-		b.fail()
+		b.b, b.err = nil, errCorrupt
 		return f
 	}
 	if numPacked == 1 {
@@ -349,7 +345,7 @@ func (b *buf) readFolder() folder {
 		f.packed = make([]int, numPacked)
 		for i := range f.packed {
 			if f.packed[i] = int(min(b.number(), maxFolderStreams)); f.packed[i] >= numIn {
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				return f
 			}
 		}
@@ -383,7 +379,7 @@ func (b *buf) readFiles() (names []string, empty []bool) {
 		case idName:
 			if p.u8() != 0 {
 				// Names stored in another stream; 7-Zip never writes this.
-				b.fail()
+				b.b, b.err = nil, errCorrupt
 				return nil, nil
 			}
 			names = make([]string, 0, n)
@@ -393,7 +389,7 @@ func (b *buf) readFiles() (names []string, empty []bool) {
 				for {
 					c := p.take(2)
 					if c == nil {
-						b.fail()
+						b.b, b.err = nil, errCorrupt
 						return nil, nil
 					}
 					if c[0] == 0 && c[1] == 0 {
@@ -405,7 +401,7 @@ func (b *buf) readFiles() (names []string, empty []bool) {
 			}
 		}
 		if p.err != nil {
-			b.fail()
+			b.b, b.err = nil, errCorrupt
 			return nil, nil
 		}
 	}
