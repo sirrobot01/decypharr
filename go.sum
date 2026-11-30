@@ -253,8 +253,8 @@ github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D
 github.com/matttproud/golang_protobuf_extensions v1.0.1/go.mod h1:D8He9yQNgCq6Z5Ld7szi9bcBfOoFv/3dc6xSMkL2PC0=
 github.com/minio/sha256-simd v1.0.0 h1:v1ta+49hkWZyvaKwrQB8elexRqm6Y0aMLjCNsrYxo6g=
 github.com/minio/sha256-simd v1.0.0/go.mod h1:OuYzVNI5vcoYIAmbIvHPl3N3jUzVedXbKy5RFepssQM=
-github.com/mnightingale/rapidyenc v0.0.0-20260606125752-cdd7bcd89529 h1:LsDtI+lSEhhVkmez9c5oHfeDu7dyE00p52nlTNd/jj4=
-github.com/mnightingale/rapidyenc v0.0.0-20260606125752-cdd7bcd89529/go.mod h1:umkw2qbiwkE5lEUiFFluNIhNnjvBoMp8uwM2+y/YFNs=
+github.com/mnightingale/rapidyenc v0.0.0-20261008131718-6657b7ca854e h1:WkLIg7IEqsaEmw2ulifF2hY8nVgLe06CXJVsk+jWgS4=
+github.com/mnightingale/rapidyenc v0.0.0-20261008131718-6657b7ca854e/go.mod h1:tJ7xSb6IpZrmLbhpztJHx9hoRQd5lC4j/sSAck26BuE=
 github.com/moby/sys/mountinfo v0.7.2 h1:1shs6aH5s4o5H2zQLn796ADW1wMrIwHsyJ2v9KouLrg=
 github.com/moby/sys/mountinfo v0.7.2/go.mod h1:1YOa8w8Ih7uW0wALDUgT1dTTSBrZ+HiBLGws92L2RU4=
 github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
