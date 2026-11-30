@@ -90,6 +90,8 @@ var goldenCases = []goldenCase{
 	{dir: "rar5-hp", password: "secret"},
 	{dir: "rar5-compressed"},
 	{dir: "rar4-multi"},
+	{dir: "rar4-aes", password: "secret"},
+	{dir: "rar4-hp", password: "secret"},
 	{dir: "7z-single"},
 	{dir: "7z-multi"},
 	{dir: "7z-multi", obfuscate: true},

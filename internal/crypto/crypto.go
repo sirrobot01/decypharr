@@ -1,6 +1,5 @@
-// Package crypto Package rar provides RAR5 encryption/decryption utilities.
-// Implements AES-256-CBC decryption with PBKDF2-HMAC-SHA256 key derivation
-// as specified in the RAR 5.0 archive format.
+// Package crypto derives the AES keys of RAR and 7z archives and decrypts
+// their AES-CBC data.
 package crypto
 
 import (
@@ -11,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"slices"
 	"unicode/utf16"
 )
@@ -19,9 +19,6 @@ const (
 	// BlockSize AES block size
 	BlockSize = 16
 
-	// AESKeySize Key sizes
-	AESKeySize = 32 // AES-256
-
 	// MaxPbkdf2Salt RAR5 constants
 	MaxPbkdf2Salt = 64
 	PwCheckSize   = 8
@@ -29,10 +26,9 @@ const (
 )
 
 var (
-	ErrBadPassword    = errors.New("rar: incorrect password")
-	ErrInvalidKeySize = errors.New("rar: invalid key size")
-	ErrInvalidIVSize  = errors.New("rar: invalid IV size")
-	ErrInvalidData    = errors.New("rar: invalid encrypted data")
+	ErrBadPassword   = errors.New("rar: incorrect password")
+	ErrInvalidIVSize = errors.New("rar: invalid IV size")
+	ErrInvalidData   = errors.New("rar: invalid encrypted data")
 )
 
 // DerivedKeys contains the keys derived from a password using RAR5's PBKDF2.
@@ -118,11 +114,9 @@ func VerifyPassword(keys *DerivedKeys, expectedCheck []byte) bool {
 	return diff == 0
 }
 
-// NewDecrypter creates an AES-256-CBC decrypter with the given key and IV.
+// NewDecrypter creates an AES-CBC decrypter with the given key and IV. The
+// key length selects AES-128, AES-192 or AES-256.
 func NewDecrypter(key, iv []byte) (cipher.BlockMode, error) {
-	if len(key) != AESKeySize {
-		return nil, ErrInvalidKeySize
-	}
 	if len(iv) != BlockSize {
 		return nil, ErrInvalidIVSize
 	}
@@ -135,7 +129,7 @@ func NewDecrypter(key, iv []byte) (cipher.BlockMode, error) {
 	return cipher.NewCBCDecrypter(block, iv), nil
 }
 
-// DecryptBlock decrypts a single block of data using AES-256-CBC.
+// DecryptBlock decrypts data using AES-CBC.
 // The data length must be a multiple of 16 (AES block size).
 // Decryption is done in-place.
 func DecryptBlock(data, key, iv []byte) error {
@@ -152,7 +146,7 @@ func DecryptBlock(data, key, iv []byte) error {
 	return nil
 }
 
-// DecryptReader wraps an io.Reader with AES-256-CBC decryption.
+// DecryptReader wraps an io.Reader with AES-CBC decryption.
 type DecryptReader struct {
 	r      io.Reader
 	mode   cipher.BlockMode
@@ -161,7 +155,7 @@ type DecryptReader struct {
 	block  []byte // Single block buffer
 }
 
-// NewDecryptReader creates a new AES-256-CBC decrypting reader.
+// NewDecryptReader creates a new AES-CBC decrypting reader.
 func NewDecryptReader(r io.Reader, key, iv []byte) (*DecryptReader, error) {
 	mode, err := NewDecrypter(key, iv)
 	if err != nil {
@@ -317,4 +311,113 @@ func SevenZipKey(password string, salt []byte, rounds int) []byte {
 		h.Write(buf)
 	}
 	return h.Sum(nil)
+}
+
+// RAR3Key derives the AES-128 key and IV of a RAR 2.9 to 4.x archive from the
+// password and an 8-byte salt, as unrar's SetKey30 does: 2^18 rounds of SHA-1
+// over the UTF-16LE password, the salt and a 3-byte round counter. Every
+// 2^14 rounds the low byte of the fifth digest word becomes the next IV byte.
+// The key is the first four digest words in little-endian order.
+func RAR3Key(password string, salt []byte) (key, iv []byte) {
+	const rounds = 0x40000
+	var raw []byte
+	for _, c := range utf16.Encode([]rune(password)) {
+		raw = binary.LittleEndian.AppendUint16(raw, c)
+	}
+	raw = append(raw, salt...)
+
+	var h rar3SHA1
+	h.reset()
+	iv = make([]byte, BlockSize)
+	for i := range rounds {
+		h.write(raw, true)
+		h.write([]byte{byte(i), byte(i >> 8), byte(i >> 16)}, false)
+		if i%(rounds/BlockSize) == 0 {
+			d := h
+			iv[i/(rounds/BlockSize)] = byte(d.sum()[4])
+		}
+	}
+	d := h.sum()
+	key = make([]byte, 0, 16)
+	for _, w := range d[:4] {
+		key = binary.LittleEndian.AppendUint32(key, w)
+	}
+	return key, iv
+}
+
+// rar3SHA1 is SHA-1 as RAR 2.9 runs it on the password: a 64-byte block
+// hashed straight from the input is overwritten with the last 16 words of
+// its message schedule, so passwords of 29 or more characters change from
+// round to round.
+type rar3SHA1 struct {
+	h   [5]uint32
+	buf [64]byte
+	n   uint64
+}
+
+func (s *rar3SHA1) reset() {
+	*s = rar3SHA1{h: [5]uint32{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}}
+}
+
+func (s *rar3SHA1) write(data []byte, rar29 bool) {
+	j := int(s.n & 63)
+	s.n += uint64(len(data))
+	i := 0
+	if j+len(data) > 63 {
+		i = copy(s.buf[j:], data)
+		s.block(s.buf[:])
+		for ; i+63 < len(data); i += 64 {
+			w := s.block(data[i : i+64])
+			if rar29 {
+				for k, v := range w {
+					binary.LittleEndian.PutUint32(data[i+4*k:], v)
+				}
+			}
+		}
+		j = 0
+	}
+	copy(s.buf[j:], data[i:])
+}
+
+func (s *rar3SHA1) sum() [5]uint32 {
+	n := s.n
+	pad := make([]byte, 1, 72)
+	pad[0] = 0x80
+	pad = append(pad, make([]byte, (119-n%64)%64)...)
+	pad = binary.BigEndian.AppendUint64(pad, n<<3)
+	s.write(pad, false)
+	return s.h
+}
+
+// block hashes one 64-byte block and returns the last 16 words of its
+// message schedule.
+func (s *rar3SHA1) block(p []byte) [16]uint32 {
+	var w [16]uint32
+	for i := range w {
+		w[i] = binary.BigEndian.Uint32(p[4*i:])
+	}
+	a, b, c, d, e := s.h[0], s.h[1], s.h[2], s.h[3], s.h[4]
+	for i := range 80 {
+		if i >= 16 {
+			w[i&15] = bits.RotateLeft32(w[(i+13)&15]^w[(i+8)&15]^w[(i+2)&15]^w[i&15], 1)
+		}
+		var f, k uint32
+		switch {
+		case i < 20:
+			f, k = b&c|^b&d, 0x5A827999
+		case i < 40:
+			f, k = b^c^d, 0x6ED9EBA1
+		case i < 60:
+			f, k = b&c|b&d|c&d, 0x8F1BBCDC
+		default:
+			f, k = b^c^d, 0xCA62C1D6
+		}
+		a, b, c, d, e = bits.RotateLeft32(a, 5)+f+e+k+w[i&15], a, bits.RotateLeft32(b, 30), c, d
+	}
+	s.h[0] += a
+	s.h[1] += b
+	s.h[2] += c
+	s.h[3] += d
+	s.h[4] += e
+	return w
 }

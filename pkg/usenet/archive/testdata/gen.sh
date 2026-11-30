@@ -22,6 +22,10 @@ mk rar5-aes;        rar rar/rar a -ep -m0 -v64k -ma5 -psecret rar5-aes/movie.rar
 mk rar5-hp;         rar rar/rar a -ep -m0 -v64k -ma5 -hpsecret rar5-hp/movie.rar src/movie.mkv
 mk rar5-compressed; rar rar/rar a -ep -m3 -ma5 rar5-compressed/movie.rar src/text.mkv
 mk rar4-multi;      rar r6/rar/rar a -ep -m0 -v32k -ma4 -vn rar4-multi/movie.rar src/movie.mkv
+mk rar4-aes;        rar r6/rar/rar a -ep -m0 -v64k -ma4 -vn -psecret rar4-aes/movie.rar src/movie.mkv
+mk rar4-hp;         rar r6/rar/rar a -ep -m0 -v64k -ma4 -vn -hpsecret rar4-hp/movie.rar src/movie.mkv
+# RAR 2.9 hashes passwords of 29 or more characters differently.
+mk rar4-hp-long;    rar r6/rar/rar a -ep -m0 -ma4 -hp0123456789abcdefghijklmnopqrstuvwxyz rar4-hp-long/movie.rar src/movie.nfo
 
 mk 7z-single;     (cd src && 7zz a -mx0 ../7z-single/movie.7z small.mkv >/dev/null)
 mk 7z-multi;      (cd src && 7zz a -mx0 -v64k ../7z-multi/movie.7z movie.mkv >/dev/null)

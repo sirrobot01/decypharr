@@ -231,7 +231,7 @@ type EncryptionConfig struct {
 	// Enabled indicates whether encryption is active.
 	Enabled bool
 
-	// Key is the AES-256 encryption key (32 bytes).
+	// Key is the AES key: 16 bytes for RAR4, 32 for RAR5 and 7z.
 	Key []byte
 
 	// IV is the initial vector for CBC mode (16 bytes).

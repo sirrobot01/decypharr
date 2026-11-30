@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -96,6 +97,12 @@ func TestList(t *testing.T) {
 		{dir: "rar5-hp", password: "wrong", err: archive.ErrPassword},
 		{dir: "rar5-compressed", want: map[string]string{"text.mkv": ""}},
 		{dir: "rar4-multi", want: map[string]string{"movie.mkv": movieHash}, read: 5},
+		{dir: "rar4-aes", password: "secret", want: map[string]string{"movie.mkv": movieHash}, read: 5},
+		{dir: "rar4-aes", want: map[string]string{"movie.mkv": ""}},
+		{dir: "rar4-hp", password: "secret", want: map[string]string{"movie.mkv": movieHash}, read: 5},
+		{dir: "rar4-hp", err: archive.ErrPassword},
+		{dir: "rar4-hp", password: "wrong", err: archive.ErrPassword},
+		{dir: "rar4-hp-long", password: "0123456789abcdefghijklmnopqrstuvwxyz", want: map[string]string{"movie.nfo": hex.EncodeToString(nfo[:])}},
 		{dir: "7z-single", err: archive.ErrFormat},
 	}
 	for _, tt := range tests {
@@ -118,7 +125,7 @@ func TestList(t *testing.T) {
 
 			got := map[string]string{}
 			for _, e := range entries {
-				if e.Encrypted != (tt.dir == "rar5-aes" || tt.dir == "rar5-hp") || e.Stored != (tt.dir != "rar5-compressed") {
+				if e.Encrypted != (strings.HasSuffix(tt.dir, "-aes") || strings.Contains(tt.dir, "-hp")) || e.Stored != (tt.dir != "rar5-compressed") {
 					t.Errorf("%s: Encrypted = %v, Stored = %v", e.Path, e.Encrypted, e.Stored)
 				}
 				if !e.Streamable() {
@@ -149,7 +156,8 @@ func TestList(t *testing.T) {
 			}
 
 			// Inference must give exactly what parsing every volume gives.
-			l := &lister{r: r, vols: vols, starts: r.starts, password: tt.password, keys: map[[17]byte]func() *crypto.DerivedKeys{}}
+			l := &lister{r: r, vols: vols, starts: r.starts, password: tt.password,
+				keys: map[[17]byte]func() *crypto.DerivedKeys{}, keys3: map[[salt4Size]byte]func() archive.AES{}}
 			vs := make([]*volume, len(vols))
 			all := make([]int, len(vols))
 			for i := range all {

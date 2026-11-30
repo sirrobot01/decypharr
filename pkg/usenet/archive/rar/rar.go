@@ -57,9 +57,14 @@ const (
 	file4DirMask     = 0x00e0
 	file4HighSize    = 0x0100
 	file4Unicode     = 0x0200
+	file4Salt        = 0x0400
 	method4Store     = 0x30
 	// Some RAR4 writers mark stored data with method 0x81; it streams as is.
 	method4Raw = 0x81
+	// Files packed by RAR 2.9 and later are encrypted with AES; older ones
+	// use ciphers that cannot be streamed.
+	unpVer4AES = 29
+	salt4Size  = 8
 
 	// The RAR5 format caps a header at 2 MiB, so its size fits a 3-byte vint.
 	maxHeader5 = 2 << 20
@@ -97,8 +102,9 @@ type lister struct {
 	starts   []int64
 	password string
 
-	mu   sync.Mutex
-	keys map[[17]byte]func() *crypto.DerivedKeys
+	mu    sync.Mutex
+	keys  map[[17]byte]func() *crypto.DerivedKeys
+	keys3 map[[salt4Size]byte]func() archive.AES
 }
 
 // List returns the files in the RAR archive held by r, whose volumes are vols
@@ -113,7 +119,8 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 	if n == 0 {
 		return nil, errFormat
 	}
-	l := &lister{r: r, vols: vols, starts: make([]int64, n), password: password, keys: map[[17]byte]func() *crypto.DerivedKeys{}}
+	l := &lister{r: r, vols: vols, starts: make([]int64, n), password: password,
+		keys: map[[17]byte]func() *crypto.DerivedKeys{}, keys3: map[[salt4Size]byte]func() archive.AES{}}
 	var size int64
 	for i, v := range vols {
 		if v.Size < 0 || size > math.MaxInt64-v.Size {
@@ -465,19 +472,53 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 
 func (l *lister) volume4(c *cursor) (*volume, error) {
 	v := &volume{}
+	// With encrypted headers every header after the main one is an 8-byte
+	// salt and the header, AES-CBC encrypted and padded to the block size.
+	var encrypted bool
 	for pos := int64(len(sig4)); pos+7 <= c.size; {
-		b, err := c.bytes(pos, 7)
-		if err != nil {
-			return nil, err
+		var h []byte
+		var end int64
+		if !encrypted {
+			b, err := c.bytes(pos, 7)
+			if err != nil {
+				return nil, err
+			}
+			hsize := int(le.Uint16(b[5:]))
+			if hsize < 7 {
+				return nil, errFormat
+			}
+			if h, err = c.bytes(pos, hsize); err != nil {
+				return nil, err
+			}
+			end = pos + int64(hsize)
+		} else {
+			b, err := c.bytes(pos, salt4Size+crypto.BlockSize)
+			if err != nil {
+				return nil, err
+			}
+			aes := l.derive3([salt4Size]byte(b))
+			first := slices.Clone(b[salt4Size:])
+			if err := crypto.DecryptBlock(first, aes.Key, aes.IV); err != nil {
+				return nil, err
+			}
+			hsize := int(le.Uint16(first[5:]))
+			padded := (hsize + crypto.BlockSize - 1) &^ (crypto.BlockSize - 1)
+			// A wrong key decrypts to a random size.
+			if hsize < 7 || pos+salt4Size+int64(padded) > c.size {
+				return nil, archive.ErrPassword
+			}
+			b, err = c.bytes(pos+salt4Size, padded)
+			if err != nil {
+				return nil, err
+			}
+			h = slices.Clone(b)
+			if err := crypto.DecryptBlock(h, aes.Key, aes.IV); err != nil {
+				return nil, err
+			}
+			h = h[:hsize]
+			end = pos + salt4Size + int64(padded)
 		}
-		typ, flags, hsize := b[2], le.Uint16(b[3:]), int(le.Uint16(b[5:]))
-		if hsize < 7 {
-			return nil, errFormat
-		}
-		h, err := c.bytes(pos, hsize)
-		if err != nil {
-			return nil, err
-		}
+		typ, flags, hsize := h[2], le.Uint16(h[3:]), len(h)
 		var data uint64
 		if flags&flag4LongBlock != 0 {
 			if hsize < 11 {
@@ -485,9 +526,11 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 			}
 			data = uint64(le.Uint32(h[7:]))
 		}
-		end := pos + int64(hsize)
 
-		if (typ == head4Main || typ == head4File) && uint16(crc32.ChecksumIEEE(h[2:])) != le.Uint16(h) {
+		if (encrypted || typ == head4Main || typ == head4File) && uint16(crc32.ChecksumIEEE(h[2:])) != le.Uint16(h) {
+			if encrypted {
+				return nil, archive.ErrPassword
+			}
 			return nil, fmt.Errorf("header CRC mismatch at %d: %w", pos, archive.ErrFormat)
 		}
 
@@ -496,7 +539,10 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 			return v, nil
 		case head4Main:
 			if flags&main4Password != 0 {
-				return nil, fmt.Errorf("RAR4 header encryption is not supported: %w", archive.ErrPassword)
+				if l.password == "" {
+					return nil, fmt.Errorf("headers are encrypted: %w", archive.ErrPassword)
+				}
+				encrypted = true
 			}
 		case head4File:
 			// The fixed part ends with the attributes at 28; with HIGH_SIZE the
@@ -536,6 +582,13 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 			}
 			if method == method4Raw {
 				p.size = -1
+			}
+			// The salt follows the name. The cipher runs on through the
+			// parts in later volumes, so only the first part's key matters.
+			saltAt := nameAt + nameLen
+			if p.encrypted && !p.before && l.password != "" && h[24] >= unpVer4AES && flags&file4Salt != 0 && saltAt+salt4Size <= hsize {
+				aes := l.derive3([salt4Size]byte(h[saltAt:]))
+				p.aes = &aes
 			}
 			v.parts = append(v.parts, p)
 			if p.after {
@@ -620,6 +673,23 @@ func (l *lister) derive(salt []byte, kdf byte) *crypto.DerivedKeys {
 			return crypto.DeriveKeys([]byte(l.password), k[:16], int(kdf))
 		})
 		l.keys[k] = f
+	}
+	l.mu.Unlock()
+	return f()
+}
+
+// derive3 returns the RAR 2.9 to 4.x AES key and IV for a salt. Volumes and
+// encrypted headers repeat the same salt, and a derivation runs 2^18 SHA-1
+// rounds, so each is done once.
+func (l *lister) derive3(salt [salt4Size]byte) archive.AES {
+	l.mu.Lock()
+	f, ok := l.keys3[salt]
+	if !ok {
+		f = sync.OnceValue(func() archive.AES {
+			key, iv := crypto.RAR3Key(l.password, salt[:])
+			return archive.AES{Key: key, IV: iv}
+		})
+		l.keys3[salt] = f
 	}
 	l.mu.Unlock()
 	return f()
