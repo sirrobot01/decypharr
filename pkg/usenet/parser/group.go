@@ -2,15 +2,11 @@ package parser
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,9 +56,6 @@ type contentResult struct {
 	segmentSize     int64 // decoded size of a segment (from yEnc), if available
 	partNumber      int64 // yEnc part number, if available
 	partBegin       int64 // yEnc begin offset, if available
-	// archiveSize is the size of the whole 7z archive, from the start header
-	// of its first volume.
-	archiveSize int64
 }
 
 type filePartMeta struct {
@@ -152,7 +145,6 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[s
 	}
 
 	unknownResults := p.batchDetectContentTypes(ctx, unknownFiles)
-	claimSevenZipVolumes(unknownResults)
 
 	// Only detected, supported content proceeds to logical grouping.
 	for _, result := range unknownResults {
@@ -162,162 +154,13 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[s
 	}
 
 	groups := p.groupProcessedFiles(allFiles)
+	p.claimArchiveVolumes(ctx, groups, unknownResults)
 
 	// Merge obfuscated RAR groups - when subjects are random strings,
 	// each RAR volume gets its own group. This merges them back together.
 	groups = p.mergeObfuscatedRarGroups(groups)
 
 	return groups
-}
-
-// claimSevenZipVolumes joins the volumes of an obfuscated multi-volume 7z to
-// its first volume. Only the first volume carries a signature, so the others
-// stay unclassified; but the start header gives the archive size, which the
-// unclassified posts that follow it in upload order must add up to exactly.
-func claimSevenZipVolumes(results []contentResult) {
-	var unknown []int
-	for i, r := range results {
-		if r.fileType == storage.NZBFileTypeUnknown && r.fileSize > 0 {
-			unknown = append(unknown, i)
-		}
-	}
-	slices.SortFunc(unknown, func(a, b int) int {
-		return cmp.Compare(results[a].file.Number, results[b].file.Number)
-	})
-	for i := range results {
-		first := &results[i]
-		if first.fileType != storage.NZBFileTypeSevenZip || first.actualFilename == "" || first.archiveSize <= first.fileSize {
-			continue
-		}
-		need := first.archiveSize - first.fileSize
-		var claimed []int
-		for _, j := range unknown {
-			if need <= 0 {
-				break
-			}
-			if results[j].file.Number <= first.file.Number || results[j].fileType != storage.NZBFileTypeUnknown {
-				continue
-			}
-			claimed = append(claimed, j)
-			need -= results[j].fileSize
-		}
-		if need != 0 {
-			continue
-		}
-		for _, j := range claimed {
-			results[j].fileType = storage.NZBFileTypeSevenZip
-			results[j].actualFilename = first.actualFilename
-		}
-	}
-}
-
-// mergeObfuscatedRarGroups detects and merges RAR FileGroups that likely belong
-// to the same multi-volume archive but couldn't be grouped due to obfuscated
-// subjects/filenames.
-//
-// Obfuscation detection: When an NZB has random subjects (e.g., "yXIBWWn7qKVUVpS6")
-// instead of descriptive filenames (e.g., "movie.part01.rar"), each RAR volume
-// ends up in its own single-file group. This function merges those back together.
-func (p *NZBParser) mergeObfuscatedRarGroups(groups map[string]*FileGroup) map[string]*FileGroup {
-	var singleFileRarGroups []*FileGroup
-	var otherGroups []*FileGroup
-
-	for _, group := range groups {
-		if group.Type == storage.NZBFileTypeRar && len(group.Files) == 1 {
-			singleFileRarGroups = append(singleFileRarGroups, group)
-		} else {
-			otherGroups = append(otherGroups, group)
-		}
-	}
-	if len(singleFileRarGroups) <= 1 || p.hasDeterminableDistinctRARGroups(singleFileRarGroups) {
-		return groups
-	}
-	sortFileGroups(singleFileRarGroups)
-	p.logger.Debug().
-		Int("single_file_rar_groups", len(singleFileRarGroups)).
-		Msg("Detected potential obfuscated RAR archive, merging groups")
-
-	mergedGroup := &FileGroup{
-		BaseName:       singleFileRarGroups[0].BaseName,
-		ActualFilename: singleFileRarGroups[0].ActualFilename,
-		Type:           storage.NZBFileTypeRar,
-		Files:          make([]manifest.File, 0, len(singleFileRarGroups)),
-		fileMeta:       make(map[string]filePartMeta),
-		Groups:         make(map[string]struct{}),
-	}
-	for _, group := range singleFileRarGroups {
-		mergedGroup.articleObserved = mergedGroup.articleObserved || group.articleObserved
-		mergedGroup.Files = append(mergedGroup.Files, group.Files...)
-		for key, meta := range group.fileMeta {
-			mergedGroup.fileMeta[key] = meta
-		}
-		for g := range group.Groups {
-			mergedGroup.Groups[g] = struct{}{}
-		}
-	}
-	// Upload order typically matches volume order for obfuscated volumes.
-	sort.Slice(mergedGroup.Files, func(i, j int) bool {
-		return mergedGroup.Files[i].Number < mergedGroup.Files[j].Number
-	})
-
-	result := make(map[string]*FileGroup)
-	result[mergedGroup.BaseName] = mergedGroup
-	for _, group := range otherGroups {
-		result[group.BaseName] = group
-	}
-
-	p.logger.Info().
-		Int("merged_files", len(mergedGroup.Files)).
-		Str("group_name", mergedGroup.BaseName).
-		Msg("Merged obfuscated RAR groups into single group")
-
-	return result
-}
-
-// hasDeterminableDistinctRARGroups prevents the obfuscation fallback from
-// combining clearly named standalone archives. Truly obfuscated names remain
-// mergeable because their family cannot be determined from the NZB/yEnc name.
-func (p *NZBParser) hasDeterminableDistinctRARGroups(groups []*FileGroup) bool {
-	families := make(map[string]struct{})
-	reliable := 0
-	for _, group := range groups {
-		name := group.ActualFilename
-		if name == "" && len(group.Files) > 0 {
-			name = group.Files[0].Filename
-		}
-		family := p.getBaseFilename(name)
-		if family == "" || likelyObfuscatedBase(family) {
-			continue
-		}
-		reliable++
-		families[strings.ToLower(family)] = struct{}{}
-	}
-	// More than one readable family is definitely unrelated. A mixture of a
-	// readable archive and opaque names is also insufficient evidence to join.
-	return len(families) > 1 || (reliable > 0 && reliable < len(groups))
-}
-
-func likelyObfuscatedBase(name string) bool {
-	name = strings.Trim(name, `" -`)
-	if len(name) < 12 || strings.ContainsAny(name, " ._[](){}") {
-		return false
-	}
-	letters, digits, upper, lower := 0, 0, 0, 0
-	for _, r := range name {
-		switch {
-		case r >= '0' && r <= '9':
-			digits++
-		case r >= 'A' && r <= 'Z':
-			letters++
-			upper++
-		case r >= 'a' && r <= 'z':
-			letters++
-			lower++
-		default:
-			return false
-		}
-	}
-	return letters+digits == len(name) && (digits > 0 || (upper > 0 && lower > 0))
 }
 
 func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []manifest.File) []contentResult {
@@ -378,41 +221,47 @@ func (p *NZBParser) groupProcessedFiles(allFiles []contentResult) map[string]*Fi
 		if group.ActualFilename == "" && item.actualFilename != "" {
 			group.ActualFilename = item.actualFilename
 		}
-		group.articleObserved = group.articleObserved || item.articleObserved
-
-		// Update the filename only when content detection produced one; a
-		// content-detected file whose yEnc header carried no name must keep
-		// its subject-derived filename (it may be the only extension source).
-		if item.actualFilename != "" {
-			item.file.Filename = item.actualFilename
-		}
-
-		group.Files = append(group.Files, item.file)
-		for _, g := range item.file.Groups {
-			group.Groups[g] = struct{}{}
-		}
-
-		if item.fileSize > 0 || item.segmentSize > 0 || item.partNumber > 0 || item.partBegin > 0 {
-			if metaKey := fileMetaKey(item.file); metaKey != "" {
-				meta := group.fileMeta[metaKey]
-				if meta.fileSize == 0 && item.fileSize > 0 {
-					meta.fileSize = item.fileSize
-				}
-				if meta.segmentSize == 0 && item.segmentSize > 0 {
-					meta.segmentSize = item.segmentSize
-				}
-				if meta.partNumber == 0 && item.partNumber > 0 {
-					meta.partNumber = item.partNumber
-				}
-				if meta.partBegin == 0 && item.partBegin > 0 {
-					meta.partBegin = item.partBegin
-				}
-				group.fileMeta[metaKey] = meta
-			}
-		}
+		group.add(item)
 	}
 
 	return groups
+}
+
+// add puts a posted file and what content detection learned about it into
+// the group.
+func (g *FileGroup) add(item contentResult) {
+	g.articleObserved = g.articleObserved || item.articleObserved
+
+	// Update the filename only when content detection produced one; a
+	// content-detected file whose yEnc header carried no name must keep
+	// its subject-derived filename (it may be the only extension source).
+	if item.actualFilename != "" {
+		item.file.Filename = item.actualFilename
+	}
+
+	g.Files = append(g.Files, item.file)
+	for _, name := range item.file.Groups {
+		g.Groups[name] = struct{}{}
+	}
+
+	if item.fileSize > 0 || item.segmentSize > 0 || item.partNumber > 0 || item.partBegin > 0 {
+		if metaKey := fileMetaKey(item.file); metaKey != "" {
+			meta := g.fileMeta[metaKey]
+			if meta.fileSize == 0 && item.fileSize > 0 {
+				meta.fileSize = item.fileSize
+			}
+			if meta.segmentSize == 0 && item.segmentSize > 0 {
+				meta.segmentSize = item.segmentSize
+			}
+			if meta.partNumber == 0 && item.partNumber > 0 {
+				meta.partNumber = item.partNumber
+			}
+			if meta.partBegin == 0 && item.partBegin > 0 {
+				meta.partBegin = item.partBegin
+			}
+			g.fileMeta[metaKey] = meta
+		}
+	}
 }
 
 // fileMetaKey returns a stable key for associating per-file metadata.
@@ -569,12 +418,6 @@ func (p *NZBParser) inspectFileByContent(ctx context.Context, file manifest.File
 		}
 		result.actualFilename += inferredExtension
 	}
-	// The 7z start header holds the offset and size of the end header, so it
-	// gives the archive size. Only a snippet from the first part holds it.
-	if s := data.Snippet; fileType == storage.NZBFileTypeSevenZip && data.Begin <= 1 && len(s) >= 32 &&
-		crc32.ChecksumIEEE(s[12:32]) == binary.LittleEndian.Uint32(s[8:]) {
-		result.archiveSize = int64(32 + binary.LittleEndian.Uint64(s[12:]) + binary.LittleEndian.Uint64(s[20:]))
-	}
 	return result, nil
 }
 
@@ -607,7 +450,8 @@ func (p *NZBParser) detectFileTypeAndExtensionFromContent(data []byte) (storage.
 		return storage.NZBFileTypeIgnore, ""
 	case bytes.HasPrefix(data, []byte("Rar!\x1A\x07\x00")), bytes.HasPrefix(data, []byte("Rar!\x1A\x07\x01\x00")):
 		return storage.NZBFileTypeRar, ""
-	case bytes.HasPrefix(data, []byte{0x50, 0x4B, 0x03, 0x04}):
+	// A split ZIP starts with the spanning marker before its first header.
+	case bytes.HasPrefix(data, []byte("PK\x03\x04")), bytes.HasPrefix(data, []byte("PK\x07\x08")):
 		return storage.NZBFileTypeZip, ""
 	case bytes.HasPrefix(data, []byte{0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C}):
 		return storage.NZBFileTypeSevenZip, ""

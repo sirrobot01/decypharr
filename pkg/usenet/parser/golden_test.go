@@ -70,13 +70,18 @@ func (b *memBackend) Stat(_ context.Context, id string) error {
 }
 
 type goldenCase struct {
-	dir       string
-	password  string
-	obfuscate bool
+	dir      string
+	password string
+	// obfuscate gives every file a random name; partly only every other one,
+	// starting with the second.
+	obfuscate, partly bool
 }
 
 func (c goldenCase) name() string {
-	if c.obfuscate {
+	switch {
+	case c.partly:
+		return c.dir + "-partly-obfuscated"
+	case c.obfuscate:
 		return c.dir + "-obfuscated"
 	}
 	return c.dir
@@ -95,12 +100,14 @@ var goldenCases = []goldenCase{
 	{dir: "7z-single"},
 	{dir: "7z-multi"},
 	{dir: "7z-multi", obfuscate: true},
+	{dir: "7z-multi", partly: true},
 	{dir: "7z-aes", password: "secret"},
 	{dir: "7z-solid"},
 	{dir: "7z-compressed"},
 	{dir: "7z-rar"},
 	{dir: "zip-stored"},
 	{dir: "zip-split"},
+	{dir: "zip-split", obfuscate: true},
 	{dir: "zip-crypt", password: "secret"},
 	{dir: "zip-deflate"},
 	{dir: "media"},
@@ -127,7 +134,7 @@ func newFixture(tb testing.TB, c goldenCase) (*memBackend, []byte) {
 			tb.Fatal(err)
 		}
 		name := entry.Name()
-		if c.obfuscate {
+		if c.obfuscate || c.partly && i%2 == 1 {
 			name = fmt.Sprintf("%x", md5.Sum([]byte(c.dir+"/"+entry.Name())))
 		}
 		total := (len(data) + articleSize - 1) / articleSize
@@ -275,9 +282,6 @@ func BenchmarkParse(b *testing.B) {
 	_ = config.Get()
 
 	for _, c := range goldenCases {
-		if c.obfuscate && c.dir != "rar5-multi" {
-			continue
-		}
 		b.Run(c.name(), func(b *testing.B) {
 			backend, document := newFixture(b, c)
 			backend.latency = 20 * time.Millisecond
