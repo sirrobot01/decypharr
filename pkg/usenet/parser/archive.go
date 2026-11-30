@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -36,7 +37,7 @@ func (p *NZBParser) processArchive(ctx context.Context, group *FileGroup, passwo
 	if err != nil {
 		return nil, err
 	}
-	return p.listArchive(ctx, group.Type, layout, vols, password, getGroupsList(group.Groups))
+	return p.listArchive(ctx, group.Type, layout, vols, password, slices.Sorted(maps.Keys(group.Groups)))
 }
 
 // listArchive lists the archive whose volumes lie end to end in layout. Stored

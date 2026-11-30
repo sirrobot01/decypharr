@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -171,7 +172,6 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 		}
 	}()
 
-	// Parse each group (with deferred archive option)
 	files, groupErr := p.processFileGroups(ctx, groups, nzb.Password)
 	if groupErr != nil {
 		return nil, groupErr
@@ -187,7 +187,6 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 	hasOneFile := len(files) == 1
 	skippedFiles := 0
 	var skippedErr error
-	// Calculate total Size
 	for _, file := range files {
 		if hasOneFile {
 			// Only append extension if NZB name doesn't already have the same extension
@@ -429,15 +428,13 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		return nil
 	}
 
-	// Sort files for consistent ordering
-	sort.Slice(group.Files, func(i, j int) bool {
-		return group.Files[i].Number < group.Files[j].Number
+	slices.SortFunc(group.Files, func(a, b manifest.File) int {
+		return cmp.Compare(a.Number, b.Number)
 	})
 
-	// Determine extension
-	ext := determineExtension(group)
-	if ext == "" {
-		ext = filepath.Ext(group.ActualFilename)
+	ext := filepath.Ext(group.ActualFilename)
+	if i := slices.IndexFunc(group.Files, func(f manifest.File) bool { return filepath.Ext(f.Filename) != "" }); i >= 0 {
+		ext = filepath.Ext(group.Files[i].Filename)
 	}
 	if ext == "" {
 		return nil
@@ -447,7 +444,7 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 
 	file := &storage.NZBFile{
 		Name:     name,
-		Groups:   getGroupsList(group.Groups),
+		Groups:   slices.Sorted(maps.Keys(group.Groups)),
 		Segments: []storage.NZBSegment{},
 		Password: password,
 		FileType: group.Type,
@@ -480,15 +477,6 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 	return file
 }
 
-func getGroupsList(groups map[string]struct{}) []string {
-	result := make([]string, 0, len(groups))
-	for g := range groups {
-		result = append(result, g)
-	}
-	sort.Strings(result)
-	return result
-}
-
 func determineNZBName(filename string, meta map[string]string) string {
 	// Prefer filename if it exists
 	if filename != "" {
@@ -499,15 +487,4 @@ func determineNZBName(filename string, meta map[string]string) string {
 		filename = title
 	}
 	return utils.RemoveInvalidChars(filename)
-}
-
-func determineExtension(group *FileGroup) string {
-	// Try to determine extension from filenames
-	for _, file := range group.Files {
-		ext := filepath.Ext(file.Filename)
-		if ext != "" {
-			return ext
-		}
-	}
-	return ""
 }
