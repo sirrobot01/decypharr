@@ -8,8 +8,11 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
+	"unicode/utf16"
 )
 
 const (
@@ -296,4 +299,22 @@ func ParseEncryptionHeader(data []byte) (*EncryptionHeader, error) {
 	}
 
 	return header, nil
+}
+
+// SevenZipKey derives the AES-256 key of a 7z archive (7zAES). The key is the
+// SHA-256 of rounds copies of salt, the UTF-16LE password and a little-endian
+// round counter.
+func SevenZipKey(password string, salt []byte, rounds int) []byte {
+	buf := slices.Clone(salt)
+	for _, c := range utf16.Encode([]rune(password)) {
+		buf = binary.LittleEndian.AppendUint16(buf, c)
+	}
+	n := len(buf)
+	buf = append(buf, make([]byte, 8)...)
+	h := sha256.New()
+	for i := range uint64(rounds) {
+		binary.LittleEndian.PutUint64(buf[n:], i)
+		h.Write(buf)
+	}
+	return h.Sum(nil)
 }

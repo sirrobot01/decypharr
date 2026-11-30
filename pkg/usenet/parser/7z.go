@@ -12,6 +12,7 @@ import (
 
 	"github.com/javi11/sevenzip"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/crypto"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -87,6 +88,14 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 		}
 	}
 
+	// The first file of a folder starts where the folder's packed data starts.
+	folderStart := make(map[int]int64)
+	for _, file := range fileList {
+		if start, ok := folderStart[file.FolderIndex]; !ok || file.Offset < start {
+			folderStart[file.FolderIndex] = file.Offset
+		}
+	}
+
 	var files []*storage.NZBFile
 
 	// Parse RAR files by reading their headers directly from readerAt
@@ -110,10 +119,22 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 			name = path.Base(internal)
 		}
 
+		// A stored, encrypted file is AES-256-CBC over its data. The reader
+		// decrypts whole blocks, so the segments cover the padded data.
+		var key, iv []byte
+		length := int64(file.Size)
+		if file.Encrypted && !file.Compressed {
+			key, iv, err = sevenZipAES(readerAt, file, folderStart[file.FolderIndex], password)
+			if err != nil {
+				return nil, fmt.Errorf("7z file %q: %w", internal, err)
+			}
+			length = (length + crypto.BlockSize - 1) / crypto.BlockSize * crypto.BlockSize
+		}
+
 		// Slice segments for this file's byte range using offset from sevenzip
 		var segments []storage.NZBSegment
 		if file.Offset >= 0 && file.Size > 0 {
-			sliced, err := segmentIndex.slice(file.Offset, int64(file.Size), true)
+			sliced, err := segmentIndex.slice(file.Offset, length, true)
 			if err != nil || len(sliced) == 0 {
 				if err == nil {
 					err = fmt.Errorf("no source segments overlap the file range")
@@ -127,14 +148,17 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 		}
 
 		files = append(files, &storage.NZBFile{
-			Name:         name,
-			InternalPath: internal,
-			Size:         int64(file.Size),
-			IsStored:     !file.Compressed,
-			Groups:       getGroupsList(group.Groups),
-			Segments:     segments,
-			Password:     password,
-			FileType:     storage.NZBFileTypeSevenZip,
+			Name:          name,
+			InternalPath:  internal,
+			Size:          int64(file.Size),
+			IsStored:      !file.Compressed,
+			Groups:        getGroupsList(group.Groups),
+			Segments:      segments,
+			Password:      password,
+			FileType:      storage.NZBFileTypeSevenZip,
+			IsEncrypted:   key != nil,
+			EncryptionKey: key,
+			EncryptionIV:  iv,
 		})
 	}
 
@@ -147,6 +171,30 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 		Msg("7z archive processing complete")
 
 	return files, nil
+}
+
+// sevenZipAES returns the AES key and IV to decrypt a stored 7z file from its
+// first byte. A file inside a folder continues the folder's CBC chain, so its
+// IV is the ciphertext block before it. That works only when the file starts
+// on a block boundary.
+func sevenZipAES(readerAt io.ReaderAt, file sevenzip.FileInfo, folderStart int64, password string) ([]byte, []byte, error) {
+	if password == "" {
+		return nil, nil, errors.New("encrypted, and the NZB has no password")
+	}
+	if file.KDFIterations <= 0 || len(file.AESIV) == 0 {
+		return nil, nil, errors.New("encrypted with unsupported AES parameters")
+	}
+	iv := make([]byte, crypto.BlockSize)
+	copy(iv, file.AESIV)
+	if into := file.Offset - folderStart; into > 0 {
+		if into%crypto.BlockSize != 0 {
+			return nil, nil, errors.New("encrypted file does not start on an AES block boundary")
+		}
+		if _, err := readerAt.ReadAt(iv, file.Offset-crypto.BlockSize); err != nil {
+			return nil, nil, fmt.Errorf("read AES IV: %w", err)
+		}
+	}
+	return crypto.SevenZipKey(password, file.AESSalt, file.KDFIterations), iv, nil
 }
 
 // processRARFilesFromPositions creates volume descriptors for RAR files based on their positions
