@@ -1,26 +1,3 @@
-[
-  {
-    "name": "movie.mkv",
-    "internal_path": "small.mkv",
-    "size": 98304,
-    "file_type": "rar",
-    "stored": true,
-    "encrypted": false,
-    "sha256": "aecd15affacb304fc748f7d51af648bde5e429778b7a3a5e9a63680d1f6ef213",
-    "segments": [
-      "445a032d35e9bf1d@golden 8121 0 8120 71",
-      "a525951f4f0f37f3@golden 8192 8121 16312 0",
-      "87c536ff3a0077d4@golden 8192 16313 24504 0",
-      "714a4060d6f88442@golden 8192 24505 32696 0",
-      "9c92996aff4439be@golden 8192 32697 40888 0",
-      "8bfed51b4a1e1395@golden 8192 40889 49080 0",
-      "9c49b8e0a3ed6365@golden 8192 49081 57272 0",
-      "a1cf0f49ecac35b6@golden 8192 57273 65464 0",
-      "26a2711fd6372e76@golden 8192 65465 73656 0",
-      "8a16c6366d80346e@golden 8192 73657 81848 0",
-      "ad7ec38257642551@golden 8192 81849 90040 0",
-      "78dd92ec9f341066@golden 8192 90041 98232 0",
-      "65d28c859aa5078f@golden 71 98233 98303 0"
-    ]
-  }
-]
+{
+  "error": "process file group \"movie\": RAR archive contains no stored (uncompressed) files; cannot stream"
+}
