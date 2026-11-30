@@ -116,11 +116,6 @@ type ArticleBroker struct {
 	bytesFetched   atomic.Int64
 }
 
-// NewArticleBroker creates a source backed by the configured NNTP client.
-func NewArticleBroker(manager *nntp.Client, maxConcurrent int, bodyCacheBytes int64) *ArticleBroker {
-	return newArticleBroker(nntpArticleBackend{manager: manager}, maxConcurrent, bodyCacheBytes)
-}
-
 func newArticleBroker(backend articleBackend, maxConcurrent int, bodyCacheBytes int64) *ArticleBroker {
 	if maxConcurrent <= 0 {
 		maxConcurrent = 1

@@ -33,7 +33,7 @@ type NZBParser struct {
 // NewParser creates an NZB parser with a connection manager.
 func NewParser(manager *nntp.Client, maxConcurrent int, logger zerolog.Logger) *NZBParser {
 	return NewParserWithSource(
-		NewArticleBroker(manager, maxConcurrent, defaultArticleBodyCacheBytes),
+		newArticleBroker(nntpArticleBackend{manager: manager}, maxConcurrent, defaultArticleBodyCacheBytes),
 		maxConcurrent,
 		logger,
 	)
@@ -323,13 +323,13 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 	lastCh := make(chan headerResult, 1)
 
 	go func() {
-		data, err := fetchFileHeader(ctx, p.source, firstFile)
+		data, err := fetchFileHeaderPrefix(ctx, p.source, firstFile, metadataOnly)
 		firstCh <- headerResult{data, err}
 	}()
 
 	if !sameFile {
 		go func() {
-			data, err := fetchFileHeader(ctx, p.source, lastFile)
+			data, err := fetchFileHeaderPrefix(ctx, p.source, lastFile, metadataOnly)
 			lastCh <- headerResult{data, err}
 		}()
 	}
