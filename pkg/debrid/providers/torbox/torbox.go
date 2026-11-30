@@ -324,7 +324,7 @@ func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	// This limit covers adds only, so streaming and listing keep running.
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -729,7 +729,7 @@ func (tb *Torbox) requestLink(ctx context.Context, acc *account.Account, id stri
 	if err != nil {
 		return "", err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	// TorBox explains refusals in the body, whatever the status.
 	var res DownloadLinksResponse

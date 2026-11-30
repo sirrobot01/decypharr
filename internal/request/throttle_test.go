@@ -40,7 +40,7 @@ func get(t *testing.T, client *Client, url string) error {
 	}
 	resp, err := client.Do(req)
 	if err == nil {
-		DrainAndClose(resp.Body)
+		resp.Body.Close()
 	}
 	return err
 }
@@ -134,7 +134,7 @@ func TestDoOnceSendsOneRequestAndKeepsTheStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests || calls.Load() != 1 || limiter.takes.Load() != 1 {
 		t.Fatalf("status %d after %d calls and %d limiter takes", resp.StatusCode, calls.Load(), limiter.takes.Load())
 	}

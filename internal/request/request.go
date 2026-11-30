@@ -215,7 +215,7 @@ func retryAfterBackoff(min, max time.Duration, attemptNum int, resp *http.Respon
 // type here, because callers cannot see the status of a request that failed.
 func (c *Client) handleExhausted(resp *http.Response, err error, tries int) (*http.Response, error) {
 	if resp != nil {
-		defer DrainAndClose(resp.Body)
+		defer resp.Body.Close()
 	}
 	if throttled, ok := errors.AsType[*ThrottledError](err); ok {
 		return nil, throttled

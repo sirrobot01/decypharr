@@ -50,7 +50,7 @@ func TestDecodeJSON(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer DrainAndCloseResponse(resp)
+			defer resp.Body.Close()
 
 			var out []record
 			err = DecodeJSON(resp, &out)
