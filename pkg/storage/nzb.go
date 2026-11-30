@@ -110,21 +110,3 @@ type NZBSegment struct {
 	Group            string `json:"group"`                                           // Newsgroup
 	SegmentDataStart int64  `json:"segment_data_start" msgpack:"segment_data_start"` // Offset within the decoded NNTP segment where reading should begin (for sliced reads)
 }
-
-// ArchiveVolumeInfo holds metadata about archive volumes (internal parser use only)
-type ArchiveVolumeInfo struct {
-	Name         string
-	Size         int64
-	SegmentStart int
-	SegmentEnd   int
-}
-
-// ExtractedFileInfo contains metadata for an extracted file from an archive
-type ExtractedFileInfo struct {
-	FileName     string
-	InternalPath string
-	FileSize     int64
-	DataOffset   int64 // Offset within the archive where file data starts
-	IsStored     bool
-	Segments     []NZBSegment
-}

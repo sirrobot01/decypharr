@@ -1,15 +1,18 @@
 package parser
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 )
 
 // segmentLayout is an immutable prefix index over decoded article segments.
-// Archive parsers construct it once and use binary search for every file range
-// instead of rescanning the entire NZB segment list per extracted file.
+// Archive listing reads through it and maps every entry range with a binary
+// search instead of rescanning the entire NZB segment list.
 type segmentLayout struct {
 	segments []storage.NZBSegment
 	ends     []int64 // exclusive absolute end for each segment
@@ -38,43 +41,9 @@ func newSegmentLayout(segments []storage.NZBSegment) (*segmentLayout, error) {
 	return layout, nil
 }
 
-// validateVolumes proves that volume metadata describes the same contiguous
-// byte stream as the indexed segments. This catches shifted archive offsets
-// before a parser can emit a plausible-looking but corrupt logical file.
-func (l *segmentLayout) validateVolumes(volumes []storage.ArchiveVolumeInfo) error {
-	if len(volumes) == 0 {
-		return fmt.Errorf("archive has no volume layout")
-	}
-	nextSegment := 0
-	var total int64
-	for index, volume := range volumes {
-		if volume.SegmentStart != nextSegment || volume.SegmentStart < 0 || volume.SegmentEnd > len(l.segments) || volume.SegmentStart >= volume.SegmentEnd {
-			return fmt.Errorf("invalid segment bounds [%d, %d) for archive volume %d", volume.SegmentStart, volume.SegmentEnd, index)
-		}
-		start := int64(0)
-		if volume.SegmentStart > 0 {
-			start = l.ends[volume.SegmentStart-1]
-		}
-		end := l.ends[volume.SegmentEnd-1]
-		if got := end - start; got != volume.Size {
-			return fmt.Errorf("archive volume %q segment size %d does not match declared size %d", volume.Name, got, volume.Size)
-		}
-		total += volume.Size
-		if total < 0 {
-			return fmt.Errorf("archive volume layout size overflows int64")
-		}
-		nextSegment = volume.SegmentEnd
-	}
-	if nextSegment != len(l.segments) || total != l.size {
-		return fmt.Errorf("archive volume layout covers %d of %d segments and %d of %d bytes", nextSegment, len(l.segments), total, l.size)
-	}
-	return nil
-}
-
-// slice returns descriptors covering [offset, offset+length). When
-// outputOffsets is true, StartOffset/EndOffset describe the extracted file;
-// otherwise they are left zero for a caller that concatenates multiple parts.
-func (l *segmentLayout) slice(offset, length int64, outputOffsets bool) ([]storage.NZBSegment, error) {
+// slice returns descriptors covering [offset, offset+length), with output
+// offsets that start at out.
+func (l *segmentLayout) slice(offset, length, out int64) ([]storage.NZBSegment, error) {
 	if length <= 0 {
 		return nil, nil
 	}
@@ -115,12 +84,8 @@ func (l *segmentLayout) slice(offset, length int64, outputOffsets bool) ([]stora
 		bytesToRead := overlapEnd - overlapStart
 		segment.SegmentDataStart += overlapStart - segmentStart
 		segment.Bytes = bytesToRead
-		segment.StartOffset = 0
-		segment.EndOffset = 0
-		if outputOffsets {
-			segment.StartOffset = outputPosition
-			segment.EndOffset = outputPosition + bytesToRead - 1
-		}
+		segment.StartOffset = out + outputPosition
+		segment.EndOffset = out + outputPosition + bytesToRead - 1
 		result = append(result, segment)
 		outputPosition += bytesToRead
 	}
@@ -128,4 +93,123 @@ func (l *segmentLayout) slice(offset, length int64, outputOffsets bool) ([]stora
 		return nil, fmt.Errorf("range [%d, %d] has a source gap (%d of %d bytes covered)", offset, end-1, outputPosition, length)
 	}
 	return result, nil
+}
+
+// getNZBSegments maps one posted file's articles to decoded byte ranges and
+// returns them with the file's decoded size.
+func getNZBSegments(index int, file manifest.File, group *FileGroup) (int64, []storage.NZBSegment) {
+	if len(file.Segments) == 0 {
+		return 0, nil
+	}
+
+	slices.SortFunc(file.Segments, func(a, b manifest.Segment) int {
+		return cmp.Compare(a.Number, b.Number)
+	})
+
+	// Segment numbers must form one contiguous range (usually 1..N, some
+	// posters number from 0). A file with holes or duplicates cannot produce
+	// a consistent offset map: the old code zero-filled missing slots, which
+	// leaked segments with empty message-ids and offset 0 into the .meta
+	// files, the streaming reader (non-monotonic offset table breaks its
+	// binary search), and Download. Reject such files outright.
+	minSegNum, maxSegNum := file.Segments[0].Number, file.Segments[0].Number
+	for _, seg := range file.Segments {
+		if seg.Number < minSegNum {
+			minSegNum = seg.Number
+		}
+		if seg.Number > maxSegNum {
+			maxSegNum = seg.Number
+		}
+	}
+	if maxSegNum-minSegNum+1 != len(file.Segments) {
+		return 0, nil
+	}
+
+	nzbSegments := make([]storage.NZBSegment, len(file.Segments))
+
+	currentOffset := int64(0)
+	metadata := *group.getMetadata()
+	partMeta := group.fileMeta[fileMetaKey(file)]
+	if partMeta.fileSize > 0 {
+		metadata.fileSize = partMeta.fileSize
+	}
+	if partMeta.segmentSize > 0 {
+		metadata.segmentSize = partMeta.segmentSize
+	}
+
+	fileSize := metadata.fileSize
+	isLegacyPositionalLast := metadata.lastFileKey == "" && index == len(group.Files)-1
+	isRecordedLast := metadata.lastFileKey != "" && metadata.lastFileKey == fileMetaKey(file)
+	if partMeta.fileSize <= 0 && (isLegacyPositionalLast || isRecordedLast) {
+		fileSize = metadata.lastFileSize
+	}
+	segmentGroup := ""
+	if len(file.Groups) > 0 {
+		segmentGroup = file.Groups[0]
+	}
+
+	for idx, segment := range file.Segments {
+		// A segment without a message id can never be fetched; it would also
+		// defeat the empty-slot duplicate check below.
+		if segment.MessageID == "" {
+			return 0, nil
+		}
+		segSize := metadata.segmentSize
+		if segSize <= 0 {
+			segSize = int64(float64(segment.Bytes) * 0.97)
+		}
+		if idx == len(file.Segments)-1 {
+			// Last segment may be smaller
+			// Last segment calculation
+			// Check if the file size metadata assumes a different file (e.g. mixed groups)
+			// Expected total size if all segments were full
+			fullSegsSize := metadata.segmentSize * int64(len(file.Segments)-1) // size of all previous segments
+
+			// If fileSize is inconsistent with the number of segments (too small or too large),
+			// fallback to estimation for this last segment.
+			// Threshold: if difference > 1.5 segments
+			isSizeMismatch := false
+			expectedTotal := fullSegsSize + metadata.segmentSize // rough estimate
+			diff := fileSize - expectedTotal
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > (metadata.segmentSize*3)/2 {
+				isSizeMismatch = true
+			}
+
+			if isSizeMismatch {
+				// Fallback: estimate from encoded bytes
+				segSize = int64(float64(segment.Bytes) * 0.97)
+			} else {
+				segSize = fileSize - fullSegsSize
+			}
+		}
+		if segSize <= 0 {
+			segSize = int64(float64(segment.Bytes) * 0.97)
+		}
+		if segSize <= 0 {
+			return 0, nil
+		}
+
+		seg := storage.NZBSegment{
+			Number:      segment.Number,
+			MessageID:   segment.MessageID,
+			Bytes:       segSize,
+			StartOffset: currentOffset,
+			EndOffset:   currentOffset + segSize - 1,
+			Group:       segmentGroup,
+		}
+
+		// Normalize to the range base so 0- and 1-indexed numbering both map
+		// onto a dense array. A duplicate number means the range check above
+		// passed on count alone while another slot stays empty — reject.
+		segIdx := segment.Number - minSegNum
+		if nzbSegments[segIdx].MessageID != "" {
+			return 0, nil
+		}
+		nzbSegments[segIdx] = seg
+		currentOffset += segSize
+	}
+	return currentOffset, nzbSegments
 }

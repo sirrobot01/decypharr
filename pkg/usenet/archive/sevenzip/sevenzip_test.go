@@ -17,7 +17,6 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	javi "github.com/javi11/sevenzip"
 	"github.com/ulikunitz/xz/lzma"
 
 	"github.com/sirrobot01/decypharr/internal/crypto"
@@ -216,7 +215,7 @@ func TestList(t *testing.T) {
 	tests = append(tests, test{"7z-rar", rarData, rarVols, "", rarWant})
 
 	// aes7z.7z holds the files of copy.7z, each encrypted in its own folder.
-	copyData, copyVols := load(t, filepath.Join("..", "..", "parser", "testdata", "copy.7z"))
+	copyData, copyVols := load(t, filepath.Join("..", "testdata", "copy.7z"))
 	copyEntries, err := List(bytes.NewReader(copyData), copyVols, "")
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +226,7 @@ func TestList(t *testing.T) {
 		sum := sha256.Sum256(copyData[r.Offset : r.Offset+r.Length])
 		aesWant[e.Path] = want{sum[:], e.Size, true, true, true}
 	}
-	aesData, aesVols := load(t, filepath.Join("..", "..", "parser", "testdata", "aes7z.7z"))
+	aesData, aesVols := load(t, filepath.Join("..", "testdata", "aes7z.7z"))
 	tests = append(tests, test{"aes7z", aesData, aesVols, "password", aesWant})
 
 	for _, c := range []struct {
@@ -309,7 +308,7 @@ func FuzzList(f *testing.F) {
 		data, _ := solid(f, password, password == "")
 		f.Add(data[startHeaderSize:], uint16(le.Uint64(data[20:])))
 	}
-	data, _ := load(f, filepath.Join("..", "..", "parser", "testdata", "copy.7z"))
+	data, _ := load(f, filepath.Join("..", "testdata", "copy.7z"))
 	f.Add(data[startHeaderSize:], uint16(le.Uint64(data[20:])))
 	f.Fuzz(func(t *testing.T, body []byte, n uint16) {
 		n = min(n, uint16(len(body)))
@@ -328,22 +327,10 @@ func BenchmarkList(b *testing.B) {
 	for _, tt := range []struct{ dir, password string }{{"7z-multi", ""}, {"7z-aes", "secret"}} {
 		data, vols := load(b, filepath.Join("..", "testdata", tt.dir, "movie.7z*"))
 		r := bytes.NewReader(data)
-		b.Run(tt.dir+"/sevenzip", func(b *testing.B) {
+		b.Run(tt.dir, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := List(r, vols, tt.password); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-		b.Run(tt.dir+"/javi11", func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				z, err := javi.NewReaderWithPassword(r, int64(len(data)), tt.password)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if _, err := z.ListFilesWithOffsets(); err != nil {
 					b.Fatal(err)
 				}
 			}
