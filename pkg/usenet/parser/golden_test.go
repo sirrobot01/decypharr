@@ -135,7 +135,7 @@ func newFixture(tb testing.TB, c goldenCase) (*memBackend, []byte) {
 		}
 		name := entry.Name()
 		if c.obfuscate || c.partly && i%2 == 1 {
-			name = fmt.Sprintf("%x", md5.Sum([]byte(c.dir+"/"+entry.Name())))
+			name = fmt.Sprintf("%x", md5.Sum([]byte(c.dir+"/"+entry.Name())))[:10+i*7%23]
 		}
 		total := (len(data) + articleSize - 1) / articleSize
 		fmt.Fprintf(&nzb, "  <file poster=\"poster@example.com\" date=\"1700000000\" subject=\"%s\">\n",

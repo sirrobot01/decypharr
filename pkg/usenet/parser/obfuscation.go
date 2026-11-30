@@ -242,9 +242,12 @@ func (p *NZBParser) hasDeterminableDistinctRARGroups(groups []*FileGroup) bool {
 	families := make(map[string]struct{})
 	reliable := 0
 	for _, group := range groups {
-		name := group.ActualFilename
-		if name == "" && len(group.Files) > 0 {
-			name = group.Files[0].Filename
+		// Only a posted name that itself says RAR names a family. A volume
+		// typed by its content was posted under an opaque name, whatever its
+		// length or shape.
+		name := group.Files[0].Filename
+		if p.detectFileType(name) != storage.NZBFileTypeRar {
+			continue
 		}
 		family := p.getBaseFilename(name)
 		if family == "" || likelyObfuscatedBase(family) {
