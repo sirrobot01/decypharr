@@ -54,7 +54,7 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 	default:
 		return nil, fmt.Errorf("unsupported archive type %q", kind)
 	}
-	entries, err := list(&articleReaderAt{ctx: ctx, source: p.source, layout: layout}, vols, password)
+	entries, err := list(&articleReaderAt{ctx: ctx, source: p.source, layout: layout, workers: p.maxConcurrent}, vols, password)
 	if err != nil {
 		return nil, fmt.Errorf("list %s archive: %w", kind, err)
 	}
