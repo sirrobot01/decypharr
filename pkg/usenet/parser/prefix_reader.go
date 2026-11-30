@@ -19,10 +19,10 @@ var ErrPrefixReadUnsupported = errors.New("analyzer prefix read is unsupported")
 // encrypted or compressed entries remain on the serving reader's transform
 // path.
 func (p *NZBParser) ReadFilePrefix(ctx context.Context, file *storage.NZBFile, maxBytes int) ([]byte, error) {
-	ctx = withSlots(ctx, p.maxConcurrent)
 	if p == nil || p.source == nil {
 		return nil, fmt.Errorf("article source is nil")
 	}
+	ctx = withSlots(ctx, p.maxConcurrent)
 	if file == nil {
 		return nil, fmt.Errorf("NZB file is nil")
 	}
