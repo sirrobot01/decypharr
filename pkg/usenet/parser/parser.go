@@ -239,11 +239,7 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	mapper := iter.Mapper[*FileGroup, groupResult]{MaxGoroutines: p.maxConcurrent}
 	results := mapper.Map(fileGroups, func(g **FileGroup) groupResult {
 		files, err := p.processFileGroup(ctx, *g, password)
-		if err != nil {
-			p.logger.Warn().Err(err).Str("group", (*g).BaseName).Msg("Failed to process file group")
-			return groupResult{err: fmt.Errorf("process file group %q: %w", (*g).BaseName, err)}
-		}
-		return groupResult{files: files}
+		return groupResult{files: files, err: err}
 	})
 
 	// Never silently omit a supported group: an invalid volume map or missing
@@ -260,7 +256,17 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 		}
 	}
 	if len(groupErrors) > 0 {
-		return nil, errors.Join(groupErrors...)
+		// Obfuscated posts fail group by group for one reason, so each reason
+		// is reported once.
+		var causes []error
+		seen := make(map[string]bool)
+		for _, err := range groupErrors {
+			if !seen[err.Error()] {
+				seen[err.Error()] = true
+				causes = append(causes, err)
+			}
+		}
+		return nil, fmt.Errorf("%d of %d file groups failed: %w", len(groupErrors), len(fileGroups), errors.Join(causes...))
 	}
 	return files, nil
 }

@@ -48,6 +48,10 @@ func sharedRotatingLogFile() *lumberjack.Logger {
 	return rotatingLogFile
 }
 
+func init() {
+	zerolog.DurationFieldFormat = zerolog.DurationFormatString
+}
+
 func New(prefix string) zerolog.Logger {
 	level := config.Get().LogLevel
 

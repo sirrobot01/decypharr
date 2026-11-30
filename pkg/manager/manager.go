@@ -403,11 +403,13 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 			m.jobQueue.Retry(job, 30*time.Second)
 			return
 		}
-		m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type)).Msg("Active download failed")
+		event := m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type))
 		if job.Entry != nil {
+			event = event.Str("name", job.Entry.Name)
 			job.Entry.MarkAsError(err)
 			_ = m.queue.Update(job.Entry)
 		}
+		event.Msg("Active download failed")
 		return
 	}
 	// The worker slot is released as soon as the job is handed off. Waiting

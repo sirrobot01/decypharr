@@ -518,11 +518,11 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		}
 		_logger := db.Logger()
 		_logger.Info().
-			Str("Provider", db.Config().Name).
-			Str("Arr", importRequest.Arr.Name).
-			Str("Hash", debridTorrent.InfoHash).
-			Str("Name", debridTorrent.Name).
-			Str("Action", string(importRequest.Action)).
+			Str("provider", db.Config().Name).
+			Str("arr", importRequest.Arr.Name).
+			Str("hash", debridTorrent.InfoHash).
+			Str("name", debridTorrent.Name).
+			Str("action", string(importRequest.Action)).
 			Msg("Processing torrent")
 
 		dbt, err := db.SubmitMagnet(debridTorrent)

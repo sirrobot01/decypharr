@@ -549,6 +549,7 @@ func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byt
 	if len(content) == 0 {
 		return nil, nil, fmt.Errorf("NZB content is empty")
 	}
+	started := time.Now()
 
 	// Validate NZB content
 	if err := validateNZB(content); err != nil {
@@ -593,16 +594,14 @@ func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byt
 		Str("nzb_id", nzb.ID).
 		Str("name", nzb.Name).
 		Int("groups", len(groups)).
-		Msg("Successfully parsed NZB file")
+		Dur("took", time.Since(started)).
+		Msg("Parsed NZB")
 	return nzb, groups, nil
 }
 
-// Process processes archive files in an NZB (full parse)
+// Process lists the archives of a parsed NZB and checks the result.
 func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[string]*parser.FileGroup) (*storage.NZB, error) {
-	u.logger.Info().
-		Str("nzb_id", nzb.ID).
-		Str("name", nzb.Name).
-		Msg("Processing archive files in NZB")
+	started := time.Now()
 
 	// Process the groups (archives)
 	updatedNZB, err := u.analyzer.Process(ctx, nzb, groups)
@@ -645,7 +644,8 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		Str("nzb_id", updatedNZB.ID).
 		Str("name", updatedNZB.Name).
 		Int("files", len(updatedNZB.Files)).
-		Msg("Successfully processed NZB archives (full parse)")
+		Dur("took", time.Since(started)).
+		Msg("Processed NZB")
 	return updatedNZB, nil
 }
 
