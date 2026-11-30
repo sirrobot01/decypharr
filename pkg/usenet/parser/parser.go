@@ -159,6 +159,7 @@ var (
 )
 
 func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) (nzb *storage.NZB, groups map[string]*FileGroup, err error) {
+	ctx = withSlots(ctx, p.maxConcurrent)
 	// Recover from panics to prevent crashes
 	defer func() {
 		if r := recover(); r != nil {
@@ -246,6 +247,7 @@ func (p *NZBParser) probeContentAvailability(
 }
 
 func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[string]*FileGroup) (result *storage.NZB, err error) {
+	ctx = withSlots(ctx, p.maxConcurrent)
 	// Recover from panics to prevent crashes
 	defer func() {
 		if r := recover(); r != nil {

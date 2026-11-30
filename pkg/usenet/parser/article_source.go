@@ -185,10 +185,11 @@ func (b *ArticleBroker) Stat(ctx context.Context, messageID string) error {
 		if b.IsAvailable(messageID) {
 			return struct{}{}, nil
 		}
-		if err := b.acquire(ctx); err != nil {
+		slots, err := b.acquire(ctx)
+		if err != nil {
 			return nil, err
 		}
-		defer b.release()
+		defer func() { <-slots }()
 
 		b.networkStats.Add(1)
 		if err := b.backend.Stat(ctx, messageID); err != nil {
@@ -257,10 +258,11 @@ func (b *ArticleBroker) load(ctx context.Context, messageID string) (articleObse
 		if body, metadata, ok := b.cachedBody(messageID); ok {
 			return articleObservation{body: body, metadata: metadata}, nil
 		}
-		if err := b.acquire(ctx); err != nil {
+		slots, err := b.acquire(ctx)
+		if err != nil {
 			return nil, err
 		}
-		defer b.release()
+		defer func() { <-slots }()
 
 		b.networkBodies.Add(1)
 		body, metadata, err := b.backend.Fetch(ctx, messageID)
@@ -437,15 +439,29 @@ func (b *ArticleBroker) evictEntriesLocked() {
 	}
 }
 
-func (b *ArticleBroker) acquire(ctx context.Context) error {
-	select {
-	case b.slots <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+type slotsKey struct{}
+
+// withSlots gives one job its own connection limit of n. Article loads made
+// with the returned context use these slots, not the broker-wide ones, so
+// one NZB does not wait for another. The article cache stays shared.
+func withSlots(ctx context.Context, n int) context.Context {
+	if ctx.Value(slotsKey{}) != nil {
+		return ctx
 	}
+	return context.WithValue(ctx, slotsKey{}, make(chan struct{}, max(n, 1)))
 }
 
-func (b *ArticleBroker) release() {
-	<-b.slots
+// acquire takes a slot from the job limit in ctx, or else from the broker.
+// The caller releases it by receiving from the returned channel.
+func (b *ArticleBroker) acquire(ctx context.Context) (chan struct{}, error) {
+	slots, ok := ctx.Value(slotsKey{}).(chan struct{})
+	if !ok {
+		slots = b.slots
+	}
+	select {
+	case slots <- struct{}{}:
+		return slots, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
