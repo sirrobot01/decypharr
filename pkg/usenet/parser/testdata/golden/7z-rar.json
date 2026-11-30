@@ -1,0 +1,17 @@
+[
+  {
+    "name": "movie.mkv",
+    "internal_path": "movie.mkv",
+    "size": 524288,
+    "file_type": "rar",
+    "stored": true,
+    "encrypted": false,
+    "sha256": "8f2ad9282a369c8458455402becf4eb7c5ef71926d47721af2d74df087620f50",
+    "segments": [
+      "b93de6c56ada7b54@golden 8089 0 8088 103",
+      "a47d73c51878ad52@golden 8192 8089 16280 0",
+      "355cb269e8ea2e46@golden 8192 16281 24472 0",
+      "ed8bd7bbb9dcb5f6@golden 8133 24473 32605 0"
+    ]
+  }
+]
