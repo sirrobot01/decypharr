@@ -1,0 +1,684 @@
+// Package rar lists the files of RAR 4 and RAR 5 archives, including
+// multi-volume, encrypted and header-encrypted (RAR 5) ones. It reads only
+// headers, never the packed data.
+package rar
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"unicode/utf16"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/sirrobot01/decypharr/internal/crypto"
+	"github.com/sirrobot01/decypharr/pkg/usenet/archive"
+)
+
+const (
+	sig4 = "Rar!\x1a\x07\x00"
+	sig5 = "Rar!\x1a\x07\x01\x00"
+
+	head5Main  = 1
+	head5File  = 2
+	head5Crypt = 4
+	head5End   = 5
+
+	flag5Extra       = 0x01
+	flag5Data        = 0x02
+	flag5SplitBefore = 0x08
+	flag5SplitAfter  = 0x10
+
+	main5VolNumber   = 0x02
+	file5Dir         = 0x01
+	file5Time        = 0x02
+	file5CRC         = 0x04
+	file5SizeUnknown = 0x08
+	extra5Crypt      = 0x01
+	crypt5PswCheck   = 0x01
+
+	head4Main = 0x73
+	head4File = 0x74
+	head4End  = 0x7b
+
+	flag4LongBlock   = 0x8000
+	main4Password    = 0x0080
+	file4SplitBefore = 0x0001
+	file4SplitAfter  = 0x0002
+	file4Encrypted   = 0x0004
+	file4DirMask     = 0x00e0
+	file4HighSize    = 0x0100
+	file4Unicode     = 0x0200
+	method4Store     = 0x30
+	// Some RAR4 writers mark stored data with method 0x81; it streams as is.
+	method4Raw = 0x81
+
+	// The RAR5 format caps a header at 2 MiB, so its size fits a 3-byte vint.
+	maxHeader5 = 2 << 20
+	readChunk  = 4 << 10
+	parallel   = 16
+)
+
+var (
+	le        = binary.LittleEndian
+	errFormat = fmt.Errorf("not a valid RAR archive: %w", archive.ErrFormat)
+)
+
+// volume is what one volume's headers say.
+type volume struct {
+	v5 bool
+	// num is the RAR volume number. RAR4 keeps it after the data, which is
+	// not read, so there it is the index in vols.
+	num   int
+	parts []part
+}
+
+// part is a file header and the data that follows it in one volume.
+type part struct {
+	path   string
+	off, n int64
+	// size is the unpacked size, or -1 when the packed size gives it.
+	size                                  int64
+	before, after, dir, stored, encrypted bool
+	aes                                   *archive.AES
+}
+
+type lister struct {
+	r        io.ReaderAt
+	vols     []archive.Volume
+	starts   []int64
+	password string
+
+	mu   sync.Mutex
+	keys map[[17]byte]func() *crypto.DerivedKeys
+}
+
+// List returns the files in the RAR archive held by r, whose volumes are vols
+// laid end to end. Parts are ordered by the volume number in the RAR5
+// headers, and by the order of vols for RAR4.
+//
+// For a regular release, where one file runs through equal-sized volumes,
+// only the first, second and last volumes and a few samples are read; the
+// data ranges of the other volumes follow from their sizes.
+func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entry, error) {
+	n := len(vols)
+	if n == 0 {
+		return nil, errFormat
+	}
+	l := &lister{r: r, vols: vols, starts: make([]int64, n), password: password, keys: map[[17]byte]func() *crypto.DerivedKeys{}}
+	var size int64
+	for i, v := range vols {
+		if v.Size < 0 || size > math.MaxInt64-v.Size {
+			return nil, fmt.Errorf("rar: bad size for volume %q: %w", v.Name, archive.ErrFormat)
+		}
+		l.starts[i] = size
+		size += v.Size
+	}
+
+	vs := make([]*volume, n)
+	picks := []int{0, 1, n - 1}
+	if n <= 5 {
+		picks = []int{0, 1, 2, 3, 4}[:n]
+	} else {
+		// The RAR5 volume number grows to two bytes at 128 and to three at
+		// 16384, which can move the data start. Those volumes serve as the
+		// template for the volumes after them.
+		m := n - 3
+		picks = append(picks, 2+m/3, 2+2*m/3)
+		for _, b := range []int{128, 16384} {
+			if b < n-1 {
+				picks = append(picks, b)
+			}
+		}
+		slices.Sort(picks)
+		picks = slices.Compact(picks)
+	}
+	if err := l.parse(vs, picks); err != nil {
+		return nil, err
+	}
+	if !l.infer(vs) {
+		rest := make([]int, 0, n)
+		for i, v := range vs {
+			if v == nil {
+				rest = append(rest, i)
+			}
+		}
+		if err := l.parse(vs, rest); err != nil {
+			return nil, err
+		}
+	}
+	return merge(vs)
+}
+
+func (l *lister) parse(vs []*volume, idx []int) error {
+	var g errgroup.Group
+	g.SetLimit(parallel)
+	for _, i := range idx {
+		if vs[i] != nil {
+			continue
+		}
+		g.Go(func() error {
+			c := cursor{r: l.r, base: l.starts[i], size: l.vols[i].Size}
+			sig, err := c.bytes(0, len(sig5))
+			switch {
+			case err != nil:
+			case string(sig) == sig5:
+				vs[i], err = l.volume5(&c)
+			case string(sig[:len(sig4)]) == sig4:
+				vs[i], err = l.volume4(&c)
+				if err == nil {
+					vs[i].num = i
+				}
+			default:
+				err = errFormat
+			}
+			if err != nil {
+				return fmt.Errorf("rar: volume %q: %w", l.vols[i].Name, err)
+			}
+			return nil
+		})
+	}
+	return g.Wait()
+}
+
+// infer fills in the volumes that were not parsed when the parsed ones show a
+// single file running through equal-sized volumes with the same header
+// layout. It reports false, changing nothing, when that does not hold.
+func (l *lister) infer(vs []*volume) bool {
+	n := len(vs)
+	if !slices.Contains(vs, nil) {
+		return true
+	}
+	first, second, last := vs[0], vs[1], vs[n-1]
+	if len(first.parts) == 0 || len(second.parts) != 1 || len(last.parts) == 0 {
+		return false
+	}
+	head, tail, ref := first.parts[len(first.parts)-1], last.parts[0], second.parts[0]
+	if !ref.before || !ref.after || !head.after || head.path != ref.path || !tail.before || tail.path != ref.path {
+		return false
+	}
+	for i, v := range vs {
+		if v != nil && (v.v5 != first.v5 || v.num != i) {
+			return false
+		}
+	}
+
+	pred := make([]part, n)
+	refStart := l.starts[1]
+	for i := 2; i < n-1; i++ {
+		if l.vols[i].Size != l.vols[1].Size {
+			return false
+		}
+		want := ref
+		want.off += l.starts[i] - refStart
+		v := vs[i]
+		if v == nil {
+			pred[i] = want
+			continue
+		}
+		if len(v.parts) != 1 {
+			return false
+		}
+		got := v.parts[0]
+		// Only the first part of an entry gives its AES key and IV.
+		got.aes = want.aes
+		if (i == 128 || i == 16384) && got.off+got.n == want.off+want.n {
+			want.off, want.n = got.off, got.n
+			ref, refStart = got, l.starts[i]
+		}
+		if got != want {
+			return false
+		}
+	}
+	for i, v := range vs {
+		if v == nil {
+			vs[i] = &volume{v5: first.v5, num: i, parts: []part{pred[i]}}
+		}
+	}
+	return true
+}
+
+func merge(vs []*volume) ([]archive.Entry, error) {
+	order := make([]int, len(vs))
+	for i, v := range vs {
+		if v.v5 != vs[0].v5 {
+			return nil, fmt.Errorf("rar: volumes mix RAR4 and RAR5: %w", archive.ErrFormat)
+		}
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(vs[a].num, vs[b].num)
+	})
+
+	var entries []archive.Entry
+	open := map[string]int{}
+	for _, i := range order {
+		for _, p := range vs[i].parts {
+			if p.dir {
+				continue
+			}
+			rg := archive.Range{Offset: p.off, Length: p.n}
+			if p.before {
+				// A continuation without its first part cannot be streamed.
+				if j, ok := open[p.path]; ok {
+					entries[j].Ranges = append(entries[j].Ranges, rg)
+				}
+				continue
+			}
+			open[p.path] = len(entries)
+			entries = append(entries, archive.Entry{
+				Path:      p.path,
+				Size:      p.size,
+				Ranges:    []archive.Range{rg},
+				Stored:    p.stored,
+				Encrypted: p.encrypted,
+				AES:       p.aes,
+			})
+		}
+	}
+	for i := range entries {
+		if e := &entries[i]; e.Size < 0 {
+			e.Size = 0
+			for _, rg := range e.Ranges {
+				e.Size += rg.Length
+			}
+		}
+	}
+	return entries, nil
+}
+
+func (l *lister) volume5(c *cursor) (*volume, error) {
+	v := &volume{v5: true}
+	var key, plain []byte
+	for pos := int64(len(sig5)); pos < c.size; {
+		var body []byte
+		var end int64
+		if key == nil {
+			b, err := c.bytes(pos, 7)
+			if err != nil {
+				return nil, err
+			}
+			size, k := binary.Uvarint(b[4:7])
+			if k <= 0 || size > maxHeader5 {
+				return nil, errFormat
+			}
+			total := 4 + k + int(size)
+			h, err := c.bytes(pos, total)
+			if err != nil {
+				return nil, err
+			}
+			if crc32.ChecksumIEEE(h[4:]) != le.Uint32(h) {
+				return nil, fmt.Errorf("header CRC mismatch at %d: %w", pos, archive.ErrFormat)
+			}
+			body, end = h[4+k:], pos+int64(total)
+		} else {
+			// An encrypted header is a 16-byte IV followed by the header,
+			// padded to the AES block size.
+			b, err := c.bytes(pos, 32)
+			if err != nil {
+				return nil, err
+			}
+			plain = append(plain[:0], b[16:32]...)
+			if err := crypto.DecryptBlock(plain, key, b[:16]); err != nil {
+				return nil, err
+			}
+			size, k := binary.Uvarint(plain[4:7])
+			if k <= 0 || size > maxHeader5 {
+				return nil, archive.ErrPassword
+			}
+			total := 4 + k + int(size)
+			padded := (total + crypto.BlockSize - 1) &^ (crypto.BlockSize - 1)
+			h, err := c.bytes(pos, 16+padded)
+			if err != nil {
+				return nil, err
+			}
+			plain = append(plain[:0], h[16:]...)
+			if err := crypto.DecryptBlock(plain, key, h[:16]); err != nil {
+				return nil, err
+			}
+			if crc32.ChecksumIEEE(plain[4:total]) != le.Uint32(plain) {
+				return nil, archive.ErrPassword
+			}
+			body, end = plain[4+k:total], pos+16+int64(padded)
+		}
+
+		f := fields{b: body}
+		typ, flags := f.uvarint(), f.uvarint()
+		var extra, data uint64
+		if flags&flag5Extra != 0 {
+			extra = f.uvarint()
+		}
+		if flags&flag5Data != 0 {
+			data = f.uvarint()
+		}
+		if f.bad || extra > uint64(len(f.b)) {
+			return nil, errFormat
+		}
+		ext := f.b[uint64(len(f.b))-extra:]
+		f.b = f.b[:uint64(len(f.b))-extra]
+		n := int64(min(data, uint64(c.size-end)))
+
+		switch typ {
+		case head5Crypt:
+			h, err := crypto.ParseEncryptionHeader(f.b)
+			if err != nil || h.Version != 0 || h.KdfCount > crypto.MaxKdfCount {
+				return nil, errFormat
+			}
+			if l.password == "" {
+				return nil, fmt.Errorf("headers are encrypted: %w", archive.ErrPassword)
+			}
+			keys := l.derive(h.Salt, byte(h.KdfCount))
+			if h.HasPwCheck && !crypto.VerifyPassword(keys, h.PwCheck) {
+				return nil, archive.ErrPassword
+			}
+			key = keys.Key
+		case head5Main:
+			if f.uvarint()&main5VolNumber != 0 {
+				num := f.uvarint()
+				if num > math.MaxInt32 {
+					return nil, errFormat
+				}
+				v.num = int(num)
+			}
+			if f.bad {
+				return nil, errFormat
+			}
+		case head5File:
+			fflags, size, _ := f.uvarint(), f.uvarint(), f.uvarint()
+			if fflags&file5Time != 0 {
+				f.next(4)
+			}
+			if fflags&file5CRC != 0 {
+				f.next(4)
+			}
+			comp, _ := f.uvarint(), f.uvarint()
+			name := f.next(f.uvarint())
+			if f.bad || size > math.MaxInt64 {
+				return nil, errFormat
+			}
+			p := part{
+				path:   strings.ToValidUTF8(string(name), "�"),
+				off:    c.base + end,
+				n:      n,
+				size:   int64(size),
+				before: flags&flag5SplitBefore != 0,
+				after:  flags&flag5SplitAfter != 0,
+				dir:    fflags&file5Dir != 0,
+				// Compression info bits 7-9 hold the method; 0 is store.
+				stored: comp>>7&7 == 0,
+			}
+			if fflags&file5SizeUnknown != 0 {
+				p.size = -1
+			}
+			for e := (fields{b: ext}); len(e.b) > 0; {
+				rec := fields{b: e.next(e.uvarint())}
+				if e.bad {
+					return nil, errFormat
+				}
+				if rec.uvarint() != extra5Crypt {
+					continue
+				}
+				ver, cflags := rec.uvarint(), rec.uvarint()
+				kdf, salt, iv := rec.next(1), rec.next(16), rec.next(16)
+				var check []byte
+				if cflags&crypt5PswCheck != 0 {
+					check = rec.next(12)
+				}
+				if rec.bad || ver != 0 || kdf[0] > crypto.MaxKdfCount {
+					return nil, errFormat
+				}
+				p.encrypted = true
+				if l.password == "" {
+					continue
+				}
+				keys := l.derive(salt, kdf[0])
+				// The record's check holds 8 bytes of the key hash and a
+				// 4-byte checksum of them, as does PwCheck.
+				if check != nil && !crypto.VerifyPassword(keys, check) {
+					return nil, archive.ErrPassword
+				}
+				p.aes = &archive.AES{Key: keys.Key, IV: bytes.Clone(iv)}
+			}
+			v.parts = append(v.parts, p)
+			// A file that continues in the next volume is the last one here.
+			if p.after {
+				return v, nil
+			}
+		case head5End:
+			return v, nil
+		}
+		if int64(data) != n {
+			break
+		}
+		pos = end + n
+	}
+	return v, nil
+}
+
+func (l *lister) volume4(c *cursor) (*volume, error) {
+	v := &volume{}
+	for pos := int64(len(sig4)); pos+7 <= c.size; {
+		b, err := c.bytes(pos, 7)
+		if err != nil {
+			return nil, err
+		}
+		typ, flags, hsize := b[2], le.Uint16(b[3:]), int(le.Uint16(b[5:]))
+		if hsize < 7 {
+			return nil, errFormat
+		}
+		h, err := c.bytes(pos, hsize)
+		if err != nil {
+			return nil, err
+		}
+		var data uint64
+		if flags&flag4LongBlock != 0 {
+			if hsize < 11 {
+				return nil, errFormat
+			}
+			data = uint64(le.Uint32(h[7:]))
+		}
+		end := pos + int64(hsize)
+
+		if (typ == head4Main || typ == head4File) && uint16(crc32.ChecksumIEEE(h[2:])) != le.Uint16(h) {
+			return nil, fmt.Errorf("header CRC mismatch at %d: %w", pos, archive.ErrFormat)
+		}
+
+		switch typ {
+		case head4End:
+			return v, nil
+		case head4Main:
+			if flags&main4Password != 0 {
+				return nil, fmt.Errorf("RAR4 header encryption is not supported: %w", archive.ErrPassword)
+			}
+		case head4File:
+			// The fixed part ends with the attributes at 28; with HIGH_SIZE the
+			// high words of the packed and unpacked sizes follow.
+			nameAt := 32
+			if flags&file4HighSize != 0 {
+				nameAt = 40
+			}
+			if hsize < nameAt {
+				return nil, errFormat
+			}
+			size := uint64(le.Uint32(h[11:]))
+			if nameAt == 40 {
+				data |= uint64(le.Uint32(h[32:])) << 32
+				size |= uint64(le.Uint32(h[36:])) << 32
+			}
+			nameLen := int(le.Uint16(h[26:]))
+			if nameAt+nameLen > hsize || size > math.MaxInt64 {
+				return nil, errFormat
+			}
+			raw := h[nameAt : nameAt+nameLen]
+			name := string(raw)
+			if i := bytes.IndexByte(raw, 0); flags&file4Unicode != 0 && i >= 0 {
+				name = unicodeName(raw[:i], raw[i+1:])
+			}
+			method := h[25]
+			p := part{
+				path:      strings.ReplaceAll(strings.ToValidUTF8(name, "�"), `\`, "/"),
+				off:       c.base + end,
+				n:         int64(min(data, uint64(c.size-end))),
+				size:      int64(size),
+				before:    flags&file4SplitBefore != 0,
+				after:     flags&file4SplitAfter != 0,
+				dir:       flags&file4DirMask == file4DirMask,
+				stored:    method == method4Store || method == method4Raw,
+				encrypted: flags&file4Encrypted != 0,
+			}
+			if method == method4Raw {
+				p.size = -1
+			}
+			v.parts = append(v.parts, p)
+			if p.after {
+				return v, nil
+			}
+		}
+		if data > uint64(c.size-end) {
+			break
+		}
+		pos = end + int64(data)
+	}
+	return v, nil
+}
+
+// unicodeName decodes a RAR4 Unicode file name: the ASCII name, then a
+// compressed UTF-16 form that copies or patches the ASCII bytes.
+func unicodeName(ascii, enc []byte) string {
+	if len(enc) == 0 {
+		return string(ascii)
+	}
+	high := uint16(enc[0])
+	enc = enc[1:]
+	var out []uint16
+	var flags byte
+	for bits := 0; len(enc) > 0; bits -= 2 {
+		if bits == 0 {
+			flags, enc, bits = enc[0], enc[1:], 8
+			if len(enc) == 0 {
+				break
+			}
+		}
+		switch flags >> 6 {
+		case 0:
+			out, enc = append(out, uint16(enc[0])), enc[1:]
+		case 1:
+			out, enc = append(out, uint16(enc[0])|high<<8), enc[1:]
+		case 2:
+			if len(enc) < 2 {
+				return string(ascii)
+			}
+			out, enc = append(out, le.Uint16(enc)), enc[2:]
+		case 3:
+			n := enc[0]
+			enc = enc[1:]
+			if n&0x80 == 0 {
+				for range int(n) + 2 {
+					if len(out) >= len(ascii) {
+						break
+					}
+					out = append(out, uint16(ascii[len(out)]))
+				}
+				break
+			}
+			if len(enc) == 0 {
+				return string(ascii)
+			}
+			fix := enc[0]
+			enc = enc[1:]
+			for range int(n&0x7f) + 2 {
+				if len(out) >= len(ascii) {
+					break
+				}
+				out = append(out, uint16(ascii[len(out)]+fix)|high<<8)
+			}
+		}
+		flags <<= 2
+	}
+	return string(utf16.Decode(out))
+}
+
+// derive returns the RAR5 keys for a salt and KDF count. Every volume repeats
+// the same salts, and a derivation runs 2^count HMAC rounds, so each is done
+// once.
+func (l *lister) derive(salt []byte, kdf byte) *crypto.DerivedKeys {
+	var k [17]byte
+	copy(k[:], salt)
+	k[16] = kdf
+	l.mu.Lock()
+	f, ok := l.keys[k]
+	if !ok {
+		f = sync.OnceValue(func() *crypto.DerivedKeys {
+			return crypto.DeriveKeys([]byte(l.password), k[:16], int(kdf))
+		})
+		l.keys[k] = f
+	}
+	l.mu.Unlock()
+	return f()
+}
+
+// cursor reads the headers of one volume. Each read fetches at least
+// readChunk bytes, so headers that follow each other come from one read.
+type cursor struct {
+	r          io.ReaderAt
+	base, size int64
+	buf        []byte
+	at         int64
+}
+
+// bytes returns n bytes at volume offset off. They stay valid until the next
+// call.
+func (c *cursor) bytes(off int64, n int) ([]byte, error) {
+	if off >= c.at && off+int64(n) <= c.at+int64(len(c.buf)) {
+		return c.buf[off-c.at:][:n], nil
+	}
+	if off < 0 || int64(n) > c.size-off {
+		return nil, fmt.Errorf("header at %d runs past the volume end: %w", off, archive.ErrFormat)
+	}
+	m := int(max(int64(n), min(readChunk, c.size-off)))
+	c.buf = slices.Grow(c.buf[:0], m)[:m]
+	if k, err := c.r.ReadAt(c.buf, c.base+off); k < m {
+		c.buf = c.buf[:0]
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("read at %d: %w", c.base+off, err)
+	}
+	c.at = off
+	return c.buf[:n], nil
+}
+
+// fields decodes RAR5 header fields. A read past the end sets bad, and all
+// later reads return zero values.
+type fields struct {
+	b   []byte
+	bad bool
+}
+
+func (f *fields) uvarint() uint64 {
+	v, n := binary.Uvarint(f.b)
+	if n <= 0 {
+		f.b, f.bad = nil, true
+		return 0
+	}
+	f.b = f.b[n:]
+	return v
+}
+
+func (f *fields) next(n uint64) []byte {
+	if n > uint64(len(f.b)) {
+		f.b, f.bad = nil, true
+		return nil
+	}
+	b := f.b[:n]
+	f.b = f.b[n:]
+	return b
+}
