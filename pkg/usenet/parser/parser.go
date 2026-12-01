@@ -21,6 +21,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 	"github.com/sourcegraph/conc/iter"
+	"golang.org/x/sync/errgroup"
 )
 
 // NZBParser identifies and processes files in NZB manifests.
@@ -316,86 +317,52 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 	}
 	lastFile := group.Files[len(group.Files)-1]
 
-	// If first and last are the same file, only need one fetch
-	sameFile := len(group.Files) == 1
-
-	type headerResult struct {
-		data *nntp.YencMetadata
-		err  error
+	// Every volume is sized like the reference unless its segment count
+	// differs. Posters often split a shorter first volume, so such volumes
+	// and the last one get their own header.
+	fetch := []manifest.File{firstFile}
+	for _, f := range group.Files {
+		key := fileMetaKey(f)
+		if key != fileMetaKey(firstFile) && (key == fileMetaKey(lastFile) || len(f.Segments) != len(firstFile.Segments)) {
+			fetch = append(fetch, f)
+		}
+	}
+	headers := make([]*nntp.YencMetadata, len(fetch))
+	g, gctx := errgroup.WithContext(ctx)
+	for i, f := range fetch {
+		g.Go(func() error {
+			data, err := fetchFileHeaderPrefix(gctx, p.source, f, metadataOnly)
+			if err != nil {
+				return fmt.Errorf("fetch header of %q: %w", f.Filename, err)
+			}
+			if data == nil {
+				return fmt.Errorf("header of %q has no yEnc metadata", f.Filename)
+			}
+			headers[i] = data
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for i, f := range fetch {
+		p.recordFileMetadata(group, f, headers[i])
 	}
 
-	// Fetch both headers in parallel
-	firstCh := make(chan headerResult, 1)
-	lastCh := make(chan headerResult, 1)
-
-	go func() {
-		data, err := fetchFileHeaderPrefix(ctx, p.source, firstFile, metadataOnly)
-		firstCh <- headerResult{data, err}
-	}()
-
-	if !sameFile {
-		go func() {
-			data, err := fetchFileHeaderPrefix(ctx, p.source, lastFile, metadataOnly)
-			lastCh <- headerResult{data, err}
-		}()
-	}
-
-	// Wait for first result
-	var firstResult headerResult
-	select {
-	case firstResult = <-firstCh:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	if firstResult.err != nil {
-		return fmt.Errorf("failed to fetch first segment header: %w", firstResult.err)
-	}
-	yencData := firstResult.data
-	if yencData == nil {
-		return fmt.Errorf("first segment header for group %s contained no yEnc metadata", group.BaseName)
-	}
-	p.recordFileMetadata(group, firstFile, yencData)
-
-	// Update the group's filename if the header provides a better one
-	// This fixes issues where the group name is based on a small .nzb file or similar
+	yencData := headers[0]
 	if yencData.Name != "" && group.Type == storage.NZBFileTypeMedia {
-		// Only update if it looks like a valid filename
-		cleanName := utils.RemoveInvalidChars(yencData.Name)
-		if cleanName != "" {
+		if cleanName := utils.RemoveInvalidChars(yencData.Name); cleanName != "" {
 			group.ActualFilename = cleanName
 		}
 	}
-
-	segmentSize := decodedPartSize(yencData)
-	fileSize := yencData.Size
-
-	// get last file size
-	var lastFileSize int64
-	if sameFile {
-		lastFileSize = fileSize
-	} else {
-		var lastResult headerResult
-		select {
-		case lastResult = <-lastCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-
-		if lastResult.err != nil {
-			return fmt.Errorf("failed to fetch last segment header: %w", lastResult.err)
-		}
-		if lastResult.data == nil {
-			return fmt.Errorf("last segment header for group %s contained no yEnc metadata", group.BaseName)
-		}
-		p.recordFileMetadata(group, lastFile, lastResult.data)
-		lastFileSize = lastResult.data.Size
+	lastFileSize := yencData.Size
+	if i := slices.IndexFunc(fetch, func(f manifest.File) bool { return fileMetaKey(f) == fileMetaKey(lastFile) }); i >= 0 {
+		lastFileSize = headers[i].Size
 	}
-
 	group.metadata = &fileAnalysisResult{
-		fileSize:     fileSize,
+		fileSize:     yencData.Size,
 		lastFileSize: lastFileSize,
-		segmentSize:  segmentSize,
+		segmentSize:  decodedPartSize(yencData),
 		lastFileKey:  fileMetaKey(lastFile),
 	}
 	return nil

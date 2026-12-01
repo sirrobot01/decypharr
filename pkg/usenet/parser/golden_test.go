@@ -100,6 +100,7 @@ var goldenCases = []goldenCase{
 	{dir: "7z-single"},
 	{dir: "7z-multi"},
 	{dir: "7z-multi", obfuscate: true},
+	{dir: "7z-firstsmall"},
 	{dir: "7z-multi", partly: true},
 	{dir: "7z-aes", password: "secret"},
 	{dir: "7z-solid"},

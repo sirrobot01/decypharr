@@ -29,6 +29,7 @@ mk rar4-hp-long;    rar r6/rar/rar a -ep -m0 -ma4 -hp0123456789abcdefghijklmnopq
 
 mk 7z-single;     (cd src && 7zz a -mx0 ../7z-single/movie.7z small.mkv >/dev/null)
 mk 7z-multi;      (cd src && 7zz a -mx0 -v64k ../7z-multi/movie.7z movie.mkv >/dev/null)
+mk 7z-firstsmall; (cd src && 7zz a -mx0 -v32k -v64k ../7z-firstsmall/movie.7z movie.mkv >/dev/null)
 mk 7z-aes;        (cd src && 7zz a -mx0 -mhe=on -psecret -v64k ../7z-aes/movie.7z movie.mkv movie.nfo >/dev/null)
 mk 7z-solid;      (cd src && 7zz a -mx0 -ms=on ../7z-solid/movie.7z small.mkv movie.nfo >/dev/null)
 mk 7z-compressed; (cd src && 7zz a -mx5 ../7z-compressed/movie.7z text.mkv >/dev/null)
