@@ -195,10 +195,15 @@ func (c *Cursor) Close() {
 	sr := c.sr
 	sr.cursorMu.Lock()
 	delete(sr.cursors, c)
+	last := len(sr.cursors) == 0
 	sr.cursorMu.Unlock()
 	// Hints this cursor queued would otherwise keep downloading a window
-	// nobody reads.
-	sr.cancelQueuedPrefetch()
+	// nobody reads. With no cursor left, the batches in flight go too.
+	if last {
+		sr.fetcher.StopPrefetch()
+	} else {
+		sr.cancelQueuedPrefetch()
+	}
 	sr.publishConsumedFloor()
 }
 

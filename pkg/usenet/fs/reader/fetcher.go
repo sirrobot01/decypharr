@@ -32,6 +32,10 @@ type SegmentFetcher struct {
 	queue          *prefetchQueue
 	prefetchQueued []atomic.Uint64 // one deduplication bit per segment
 	prefetchGen    atomic.Uint64
+	// prefetchCtx ends when StopPrefetch cancels the read-ahead in flight.
+	prefetchMu     sync.Mutex
+	prefetchCtx    context.Context
+	prefetchCancel context.CancelFunc
 	taskMu         sync.Mutex
 	taskWg         sync.WaitGroup
 	closing        bool
@@ -91,6 +95,7 @@ func NewSegmentFetcher(
 		sf.ownedScheduler = true
 	}
 	sf.queue = sf.scheduler.newQueue(sf.lead)
+	sf.prefetchCtx, sf.prefetchCancel = context.WithCancel(ctx)
 
 	return sf
 }
@@ -541,6 +546,9 @@ func (sf *SegmentFetcher) queueSpeculativeBatch(startSeg, endSeg int, priority f
 	}
 	batch := batchStorage[:batchLen]
 	gen := sf.prefetchGen.Load()
+	sf.prefetchMu.Lock()
+	ctx := sf.prefetchCtx
+	sf.prefetchMu.Unlock()
 	if !sf.submit(priority, batch[0], func() {
 		if gen != sf.prefetchGen.Load() {
 			return
@@ -552,7 +560,7 @@ func (sf *SegmentFetcher) queueSpeculativeBatch(startSeg, endSeg int, priority f
 				}
 			}
 		}()
-		sf.prefetchBatch(batch)
+		sf.prefetchBatch(ctx, batch)
 	}, func() {
 		if gen == sf.prefetchGen.Load() {
 			for _, segIdx := range batch {
@@ -725,6 +733,11 @@ func (sf *SegmentFetcher) fetchPrefetchBatch(ctx context.Context, segIndices []i
 		if writeErr == nil && n == 0 {
 			writeErr = &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "article produced no data after decoding"}
 		}
+		// A cancelled batch closes its connection; the segment was not
+		// fetched, it did not fail.
+		if writeErr != nil && ctx.Err() != nil {
+			writeErr = ctx.Err()
+		}
 		if writeErr != nil {
 			writer.Discard()
 			if firstErr == nil {
@@ -742,7 +755,7 @@ func (sf *SegmentFetcher) fetchPrefetchBatch(ctx context.Context, segIndices []i
 // segments only after it holds a connection, so a read that reaches a segment
 // still waiting here fetches it as demand. Like doFetchAttempt it has no total
 // deadline; a stalled body read fails on its own.
-func (sf *SegmentFetcher) prefetchBatch(segIndices []int) {
+func (sf *SegmentFetcher) prefetchBatch(ctx context.Context, segIndices []int) {
 	maxAttempts := sf.config.MaxRetries
 	if maxAttempts < 1 {
 		maxAttempts = 3
@@ -752,16 +765,16 @@ retryLoop:
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-sf.ctx.Done():
-				err = sf.ctx.Err()
+			case <-ctx.Done():
+				err = ctx.Err()
 				break retryLoop
 			case <-time.After(sf.retryBackoff(attempt)):
 			}
 		}
-		if err = sf.fetchPrefetchBatch(sf.ctx, segIndices); err == nil {
+		if err = sf.fetchPrefetchBatch(ctx, segIndices); err == nil {
 			break
 		}
-		if nntp.IsArticleNotFoundError(err) || nntp.IsYencDecodeError(err) || sf.ctx.Err() != nil {
+		if nntp.IsArticleNotFoundError(err) || nntp.IsYencDecodeError(err) || ctx.Err() != nil {
 			break
 		}
 		if nntp.IsAllProvidersFailed(err) && attempt >= 1 {
@@ -813,6 +826,17 @@ func (sf *SegmentFetcher) PrepareSegments(ctx context.Context, startSeg, endSeg 
 		}
 		return nil
 	}
+}
+
+// StopPrefetch drops the queued read-ahead and aborts the batches in flight.
+// It is for a reader that nobody reads any more: on a slow link a batch in
+// flight holds its connection for many seconds on data no one will read.
+func (sf *SegmentFetcher) StopPrefetch() {
+	sf.CancelPendingPrefetch()
+	sf.prefetchMu.Lock()
+	sf.prefetchCancel()
+	sf.prefetchCtx, sf.prefetchCancel = context.WithCancel(sf.ctx)
+	sf.prefetchMu.Unlock()
 }
 
 // CancelPendingPrefetch drops this reader's queued read-ahead. Tasks already

@@ -72,7 +72,7 @@ func TestCancelPendingPrefetchDrainsQueue(t *testing.T) {
 
 func TestPrefetchRangePipelinesAndPublishesEverySegment(t *testing.T) {
 	const depth = 4
-	srv, cache, fetcher, stats := newPipelineTestFetcher(t, depth, func(int) bool { return true })
+	srv, cache, fetcher, stats := newPipelineTestFetcher(t, nntpd.Config{RTT: 10 * time.Millisecond}, depth, func(int) bool { return true })
 
 	fetcher.QueuePrefetchRange(0, depth-1)
 	waitForSegmentState(t, cache, 0, StateOnDisk)
@@ -89,7 +89,7 @@ func TestPrefetchRangePipelinesAndPublishesEverySegment(t *testing.T) {
 
 func TestPrefetchRangePublishesSuccessAfterMissingArticle(t *testing.T) {
 	const depth = 2
-	_, cache, fetcher, stats := newPipelineTestFetcher(t, depth, func(i int) bool { return i == 1 })
+	_, cache, fetcher, stats := newPipelineTestFetcher(t, nntpd.Config{RTT: 10 * time.Millisecond}, depth, func(i int) bool { return i == 1 })
 
 	fetcher.QueuePrefetchRange(0, depth-1)
 	waitForSegmentState(t, cache, 0, StateFailed)
@@ -140,9 +140,9 @@ func TestStreamBodyPipelinePlanPreservesParallelism(t *testing.T) {
 	}
 }
 
-func newPipelineTestFetcher(t *testing.T, depth int, present func(int) bool) (*nntpd.Server, *SegmentCache, *SegmentFetcher, *ReaderStats) {
+func newPipelineTestFetcher(t *testing.T, srvCfg nntpd.Config, depth int, present func(int) bool) (*nntpd.Server, *SegmentCache, *SegmentFetcher, *ReaderStats) {
 	t.Helper()
-	srv, err := nntpd.New(nntpd.Config{RTT: 10 * time.Millisecond})
+	srv, err := nntpd.New(srvCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,6 +186,25 @@ func newPipelineTestFetcher(t *testing.T, depth int, present func(int) bool) (*n
 	fetcher := NewSegmentFetcher(t.Context(), client, cache, cfg, stats, zerolog.Nop())
 	t.Cleanup(fetcher.Close)
 	return srv, cache, fetcher, stats
+}
+
+func TestStopPrefetchAbortsBatchInFlight(t *testing.T) {
+	// At 32 KiB/s a 64 KiB segment takes two seconds to arrive.
+	srv, cache, fetcher, _ := newPipelineTestFetcher(t, nntpd.Config{Bandwidth: 32 << 10}, 2, func(int) bool { return true })
+	fetcher.QueuePrefetchRange(0, 1)
+	waitForSegmentState(t, cache, 0, StateFetching)
+
+	started := time.Now()
+	fetcher.StopPrefetch()
+	waitForCondition(t, func() bool {
+		return cache.GetState(0) == StateEmpty && cache.GetState(1) == StateEmpty
+	})
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("read-ahead stopped after %s, want well under the two seconds a body takes", elapsed)
+	}
+	if n := srv.CompletedBodies.Load(); n != 0 {
+		t.Fatalf("completed bodies = %d, want 0", n)
+	}
 }
 
 func waitForSegmentState(t *testing.T, cache *SegmentCache, segIdx int, want SegmentState) {
