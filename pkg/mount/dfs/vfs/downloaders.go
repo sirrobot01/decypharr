@@ -671,9 +671,9 @@ func (dls *Downloaders) extendAndFindMissingRangeLocked(r ranges.Range) ranges.R
 
 	// Grow the window with the sequential run, so a probe that reads a few MB
 	// downloads a few MB and playback reaches the full window within seconds.
-	// Once the read rate is known, hold readAheadTime of it. With several
-	// handles open, the positions interleave and the run is not known, so the
-	// full window applies.
+	// Once the read rate is known, hold readAheadTime of it. Scanners open a
+	// file more than once, so several handles get the same ramp: their
+	// interleaved reads restart the run and keep the window small.
 	now := time.Now()
 	if r.Pos < dls.runStart || r.Pos > dls.runEnd+downloaderWindow {
 		// A seek keeps the rate: the file plays at the same bitrate.
@@ -693,14 +693,11 @@ func (dls *Downloaders) extendAndFindMissingRangeLocked(r ranges.Range) ranges.R
 	}
 	dls.playPos.Store(dls.runEnd)
 	dls.playRate.Store(dls.rate)
-	if dls.item.opens.Load() <= 1 {
-		run := dls.runEnd - dls.runStart
-		window := max(readAheadRampFactor*run, minReadAhead)
-		if dls.rate > 0 {
-			window = min(window, max(dls.rate*int64(readAheadTime/time.Second), minReadAhead))
-		}
-		bufferWindow = min(bufferWindow, window)
+	window := max(readAheadRampFactor*(dls.runEnd-dls.runStart), minReadAhead)
+	if dls.rate > 0 {
+		window = min(window, max(dls.rate*int64(readAheadTime/time.Second), minReadAhead))
 	}
+	bufferWindow = min(bufferWindow, window)
 
 	r.Size += bufferWindow
 	if r.Pos+r.Size > dls.item.info.Size {

@@ -57,6 +57,8 @@ The DFS mount controls the read-ahead for each file. Usenet does not add a secon
 - While the reads continue in sequence, the read-ahead increases.
 - When Decypharr knows the read speed, the read-ahead holds 60 seconds of playback. A file with a low bitrate gets a small read-ahead. A file with a high bitrate gets more.
 - The read-ahead is never more than `read_ahead_size`.
+- These rules also apply when more than one program opens the file at the same time.
+- When the last program closes the file, Decypharr stops the read-ahead. It also stops the downloads that are in progress.
 
 When you pause, Decypharr downloads to the end of the read-ahead and then stops.
 

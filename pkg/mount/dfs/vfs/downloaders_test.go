@@ -134,8 +134,8 @@ func TestReadAheadGrowsWithSequentialRun(t *testing.T) {
 	}
 
 	dls.item.opens.Store(2)
-	if got := window(500 * testMiB); got != readAhead {
-		t.Fatalf("window with two handles open = %d, want %d", got, readAhead)
+	if got := window(500 * testMiB); got != minReadAhead {
+		t.Fatalf("window with two handles open = %d, want %d", got, minReadAhead)
 	}
 }
 
