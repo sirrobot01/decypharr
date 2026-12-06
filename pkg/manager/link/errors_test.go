@@ -12,3 +12,24 @@ func TestErrorCodeToLinkErrorRefetchesExpiredLinks(t *testing.T) {
 		t.Errorf("link_not_found: category = %v, want permanent", err.Category)
 	}
 }
+
+func TestErrorCodeToLinkErrorRetriesServerErrors(t *testing.T) {
+	for _, code := range []string{"500", "502", "503", "504", "520", "522", "525"} {
+		if err := ErrorCodeToLinkError(code); !err.ShouldRetry() {
+			t.Errorf("code %s: category = %v, want retryable", code, err.Category)
+		}
+	}
+}
+
+func TestErrorCodeToLinkErrorUnknownCodeIsNotPermanent(t *testing.T) {
+	for _, code := range []string{"418", "some_new_provider_code"} {
+		if err := ErrorCodeToLinkError(code); err.IsPermanent() {
+			t.Errorf("code %s: category = %v, want non-permanent", code, err.Category)
+		}
+	}
+	for _, code := range []string{"401", "404", "link_not_found", "file_not_available"} {
+		if err := ErrorCodeToLinkError(code); !err.IsPermanent() {
+			t.Errorf("code %s: category = %v, want permanent", code, err.Category)
+		}
+	}
+}

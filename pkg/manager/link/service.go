@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -21,6 +22,10 @@ const (
 	MaxReinsertionAttempt = 3
 	// maxValidatedEntries caps the validated-link memo map (see GetLink).
 	maxValidatedEntries = 8192
+	// failedValidationTTL bounds how long a failed validation is served from
+	// the memo map. Without it, one bad answer from the provider/CDN keeps a
+	// file unreadable until restart or the nightly reset.
+	failedValidationTTL = 5 * time.Minute
 )
 
 var (
@@ -34,8 +39,14 @@ type EntrySaver func(entry *storage.Entry) error
 
 // Service handles download link fetching and validation.
 // It uses the account-level cache for storing links and only tracks validation state.
+// validation is a memoised link validation result.
+type validation struct {
+	err error
+	at  time.Time
+}
+
 type Service struct {
-	validated      *xsync.Map[string, error]
+	validated      *xsync.Map[string, validation]
 	singleflight   singleflight.Group
 	clients        *xsync.Map[string, debrid.Client]
 	entryRefresher EntryRefresher
@@ -57,7 +68,7 @@ func New(
 	logger zerolog.Logger,
 ) *Service {
 	return &Service{
-		validated:      xsync.NewMap[string, error](),
+		validated:      xsync.NewMap[string, validation](),
 		clients:        clients,
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
@@ -125,7 +136,8 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 
 	// Is link already validated
 	// Check if we've already validated this link
-	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
+	if cached, exists := s.validated.Load(link.DownloadLink); exists && (cached.err == nil || time.Since(cached.at) < failedValidationTTL) {
+		validationErr := cached.err
 		if validationErr == nil {
 			return link, nil // Already validated successfully
 		}
@@ -171,7 +183,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	if s.validated.Size() > maxValidatedEntries {
 		s.validated.Clear()
 	}
-	s.validated.Store(link.DownloadLink, validationErr)
+	s.validated.Store(link.DownloadLink, validation{err: validationErr, at: time.Now()})
 
 	if validationErr == nil {
 		return link, nil
