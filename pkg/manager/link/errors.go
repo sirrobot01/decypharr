@@ -168,7 +168,16 @@ func ErrorCodeToLinkError(code string) *Error {
 	case "503", "read_pxy_timeout":
 		return NewRetryableError(Err503, code)
 	default:
-		return NewPermanentError(fmt.Errorf("unknown error code: %s", code), code)
+		// Any other 5xx (500, 502, 504, Cloudflare 520-526, ...) is a
+		// provider/CDN hiccup, as ClassifyStreamStatus already treats it on
+		// the streaming path. Anything else we don't recognise gets a fresh
+		// link rather than being cached as permanent: a wrong "refetchable"
+		// costs one extra link request, a wrong "permanent" leaves the file
+		// unreadable until restart.
+		if status, err := strconv.Atoi(code); err == nil && status >= 500 && status <= 599 {
+			return NewRetryableError(fmt.Errorf("HTTP %d", status), code)
+		}
+		return NewRefetchableError(fmt.Errorf("unknown error code: %s", code), code)
 	}
 }
 
