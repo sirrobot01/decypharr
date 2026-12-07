@@ -82,7 +82,9 @@ func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*stora
 			size += file.Size
 		}
 
-		// Create a season-specific managed torrent
+		// Create a season-specific managed torrent. It is saved inside the parent's
+		// folder, so the path the Arr was given for the parent exists and holds
+		// every season.
 		seasonTorrent := &storage.Entry{
 			Protocol:         torrent.Protocol,
 			InfoHash:         seasonInfo.InfoHash,
@@ -92,7 +94,7 @@ func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*stora
 			Bytes:            size,
 			Magnet:           torrent.Magnet,
 			Category:         torrent.Category,
-			SavePath:         torrent.SavePath,
+			SavePath:         torrent.DownloadPath(),
 			Status:           debridTypes.TorrentStatusDownloading,
 			ActiveProvider:   torrent.ActiveProvider,
 			Action:           torrent.Action,
