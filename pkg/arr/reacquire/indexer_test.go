@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/arr"
 )
@@ -524,10 +525,70 @@ func TestReconcileTargetedNeverWidensToTheWholeLibrary(t *testing.T) {
 	}
 }
 
+type recordingIndexCatalog chan string
+
+func (c recordingIndexCatalog) ListManagedFiles(ctx context.Context, entryID string) ([]ManagedFile, error) {
+	select {
+	case c <- entryID:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestIndexerStartupAndManualRefresh(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			catalog := make(recordingIndexCatalog, 4)
+			arrs := arr.New()
+			// Targeted requests still visit the catalog. Full scans skip Prowlarr.
+			arrs.AddOrUpdate(arr.Arr{Name: "prowlarr", Host: "http://unused.invalid", Token: "test", Type: arr.Prowlarr})
+			indexer := NewIndexer(arrs, catalog, &recordingBindingWriter{}, "", manual)
+			if err := indexer.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer indexer.Close()
+			if !indexer.ReindexEntry("prowlarr", "entry") {
+				t.Fatal("targeted index request was rejected")
+			}
+			wantFirst := ""
+			if manual {
+				wantFirst = "entry"
+			}
+			select {
+			case got := <-catalog:
+				if got != wantFirst {
+					t.Fatalf("first index request = %q, want %q", got, wantFirst)
+				}
+			case <-ctx.Done():
+				t.Fatal("indexer did not process its first request")
+			}
+			if !manual {
+				return
+			}
+			if !indexer.Refresh() {
+				t.Fatal("manual refresh was rejected")
+			}
+			for {
+				select {
+				case got := <-catalog:
+					if got == "" {
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal("manual refresh did not run")
+				}
+			}
+		})
+	}
+}
+
 func TestExhaustedTargetedRequestsCoalesceArrRefresh(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	indexer := NewIndexer(nil, nil, nil, "")
+	indexer := NewIndexer(nil, nil, nil, "", false)
 	indexer.ctx = ctx
 
 	finalAttempt := len(targetedIndexBackoff)
@@ -545,8 +606,17 @@ func TestExhaustedTargetedRequestsCoalesceArrRefresh(t *testing.T) {
 	}
 }
 
+func TestManualRefreshDoesNotPromoteExhaustedTargetedRequest(t *testing.T) {
+	indexer := NewIndexer(nil, nil, nil, "", true)
+	indexer.ctx = t.Context()
+	indexer.retryTargeted(t.Context(), indexRequest{arrName: "radarr", entryID: "entry", attempt: len(targetedIndexBackoff)})
+	if request, ok := indexer.nextRequest(); ok {
+		t.Fatalf("unexpected full-library fallback: %#v", request)
+	}
+}
+
 func TestRefreshCoverageSkipsOnlyOlderTargetedRequests(t *testing.T) {
-	indexer := NewIndexer(nil, nil, nil, "")
+	indexer := NewIndexer(nil, nil, nil, "", false)
 	indexer.markCovered("radarr", 10)
 
 	if !indexer.coveredByRefresh(indexRequest{arrName: "radarr", entryID: "old", version: 10}) {
