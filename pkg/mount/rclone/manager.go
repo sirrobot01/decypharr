@@ -40,6 +40,9 @@ type Manager struct {
 	webdavURL     string
 
 	client *rclone.Client
+
+	// refreshes merges overlapping Refresh calls for the same directories.
+	refreshes refreshCoalescer
 }
 
 type MountInfo struct {
@@ -308,19 +311,24 @@ func (m *Manager) IsReady() bool {
 	}
 }
 
-// Refresh refreshes directories in the VFS cache
+// Refresh refreshes directories in the VFS cache. Calls that arrive while a
+// refresh of the same directories is already running share one follow-up
+// refresh instead of each being sent to rclone, which handles them one at a
+// time and can stall the mount when a large folder is forgotten repeatedly.
 func (m *Manager) Refresh(dirs []string) error {
 	mountInfo := m.getMountInfo()
 	if mountInfo == nil || !mountInfo.Mounted {
 		return fmt.Errorf("mount is not mounted")
 	}
 
-	if err := m.client.Refresh(context.Background(), dirs, FSName); err != nil {
-		m.logger.Error().Err(err).
-			Msg("Failed to refresh directory")
-		return fmt.Errorf("failed to refresh directory %s : %w", dirs, err)
-	}
-	return nil
+	return m.refreshes.do(strings.Join(dirs, ","), func() error {
+		if err := m.client.Refresh(context.Background(), dirs, FSName); err != nil {
+			m.logger.Error().Err(err).
+				Msg("Failed to refresh directory")
+			return fmt.Errorf("failed to refresh directory %s : %w", dirs, err)
+		}
+		return nil
+	})
 }
 
 func (m *Manager) GetLogger() zerolog.Logger {
