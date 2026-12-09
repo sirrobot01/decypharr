@@ -266,6 +266,23 @@ func (p *ProviderEntry) NeedsUpdate(remote *debridTypes.Torrent) bool {
 	if len(p.Files) == 0 {
 		return true
 	}
+	// A provider can renumber the files of a torrent it keeps (TorBox does
+	// when it re-caches one). Then the stored id names another file, so a
+	// changed id or link for a file we hold must refresh the placement.
+	// Remote files without a link (download not ready) are skipped, since
+	// the refresh would not store them and would repeat on every cycle.
+	for _, rf := range remote.Files {
+		if rf.Link == "" || rf.Deleted {
+			continue
+		}
+		pf, ok := p.Files[rf.Name]
+		if !ok || pf == nil {
+			continue
+		}
+		if (rf.Id != "" && pf.Id != rf.Id) || pf.Link != rf.Link {
+			return true
+		}
+	}
 	return false
 }
 
