@@ -53,3 +53,49 @@ func TestCreateSymlinksSkipsMatchingDirectoryName(t *testing.T) {
 		t.Fatal("symlink target is a directory, want file")
 	}
 }
+
+func TestCreateRelativeSymlinkSurvivesMovingCommonParent(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	cfg := config.Get()
+	cfg.RelativeSymlinks = true
+
+	parent := t.TempDir()
+	root := filepath.Join(parent, "original")
+	mountPath := filepath.Join(root, "mount", "release")
+	symlinkDir := filepath.Join(root, "downloads", "release")
+	for _, dir := range []string{mountPath, symlinkDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const fileName = "release.mkv"
+	const content = "fixture content"
+	if err := os.WriteFile(filepath.Join(mountPath, fileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := &Downloader{logger: zerolog.Nop()}
+	entry := &storage.Entry{Name: "release"}
+	files := []*storage.File{{Name: fileName}}
+	paths, err := d.createSymlinksWhenMountFilesAppear(t.Context(), entry, files, mountPath, symlinkDir)
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("created %v, error %v", paths, err)
+	}
+	target, err := os.Readlink(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join("..", "..", "mount", "release", fileName)
+	if target != want {
+		t.Fatalf("target = %q, want %q", target, want)
+	}
+	moved := filepath.Join(parent, "moved")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(moved, "downloads", "release", fileName))
+	if err != nil || string(got) != content {
+		t.Fatalf("read relocated symlink: %q, error %v", got, err)
+	}
+}
