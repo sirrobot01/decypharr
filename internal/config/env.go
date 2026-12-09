@@ -41,25 +41,27 @@ func (c *Config) applyEnvOverrides() {
 		c.UseAuth = parseBool(val)
 	}
 	// Token-only auth, for headless deployments that never open the web UI.
-	// Both apply to the in-memory auth only; they must run after USE_AUTH
-	// because GetAuth returns nil while auth is disabled.
-	if val := getEnv("AUTH_TOKEN_ONLY"); val != "" {
-		if auth := c.GetAuth(); auth != nil {
+	// Both apply to the loaded auth and are not written to auth.json here,
+	// except when a token has to be minted below (a later save from the UI
+	// also persists them). They must run after USE_AUTH
+	// because GetAuth returns nil while auth is disabled. GetAuth returns a
+	// copy, so edit one copy and store it back in c.Auth.
+	if auth := c.GetAuth(); auth != nil {
+		if val := getEnv("AUTH_TOKEN_ONLY"); val != "" {
 			auth.TokenOnly = parseBool(val)
 		}
-	}
-	if val := getEnv("API_TOKEN"); val != "" {
-		if auth := c.GetAuth(); auth != nil {
+		if val := getEnv("API_TOKEN"); val != "" {
 			auth.APIToken = val
 		}
-	}
-	// setDefaults mints the token, but it ran before these overrides. Mint one
-	// here when the environment turned on token-only auth, or the mode would
-	// have no credential and would fall back to open registration.
-	if auth := c.GetAuth(); auth != nil && auth.TokenOnly && auth.APIToken == "" {
-		if token, err := GenerateAPIToken(); err == nil {
-			auth.APIToken = token
-			_ = c.SaveAuth(auth)
+		c.Auth = auth
+		// setDefaults mints the token, but it ran before these overrides. Mint
+		// one here when the environment turned on token-only auth, or the mode
+		// would have no credential and would fall back to open registration.
+		if auth.TokenOnly && auth.APIToken == "" {
+			if token, err := GenerateAPIToken(); err == nil {
+				auth.APIToken = token
+				_ = c.SaveAuth(auth)
+			}
 		}
 	}
 

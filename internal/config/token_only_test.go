@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestNeedsAuth(t *testing.T) {
 	for _, tc := range []struct {
@@ -111,5 +115,45 @@ func TestSetCredentials(t *testing.T) {
 	}
 	if got := c.GetAuth().APIToken; got != "tok" {
 		t.Errorf("APIToken = %q after enabling auth, want %q", got, "tok")
+	}
+}
+
+// The env vars must reach the auth that NeedsAuth and the API check, not a
+// copy: loadConfig runs setDefaults (which loads auth.json into c.Auth) before
+// applyEnvOverrides, and GetAuth returns a copy once c.Auth is set.
+func TestTokenOnlyFromEnvironment(t *testing.T) {
+	Reset()
+	dir := t.TempDir()
+	SetConfigPath(dir)
+	t.Cleanup(Reset)
+	// An existing config.json: with none, loadConfig writes a fresh one and
+	// returns before applying any overrides.
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"use_auth":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DECYPHARR_USE_AUTH", "true")
+	t.Setenv("DECYPHARR_AUTH_TOKEN_ONLY", "true")
+	t.Setenv("DECYPHARR_API_TOKEN", "env-token")
+
+	c := Get()
+	if c.NeedsAuth() {
+		t.Fatal("NeedsAuth() = true with DECYPHARR_AUTH_TOKEN_ONLY and DECYPHARR_API_TOKEN set")
+	}
+	if !VerifyToken("env-token") {
+		t.Error("VerifyToken rejected DECYPHARR_API_TOKEN")
+	}
+
+	// A restart with an existing auth.json (minted token, no token_only) must
+	// still pick up the environment.
+	if err := os.WriteFile(c.AuthFile(), []byte(`{"api_token":"file-token"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	Reset()
+	c = Get()
+	if c.NeedsAuth() {
+		t.Fatal("NeedsAuth() = true after restart with an existing auth.json")
+	}
+	if !VerifyToken("env-token") || VerifyToken("file-token") {
+		t.Error("DECYPHARR_API_TOKEN did not replace the token from auth.json")
 	}
 }
