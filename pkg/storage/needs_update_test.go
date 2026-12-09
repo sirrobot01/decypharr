@@ -62,3 +62,54 @@ func TestRefreshedPlacementConverges(t *testing.T) {
 		t.Fatal("placement still stale after refresh")
 	}
 }
+
+// TorBox listings keep one file per base name, so a torrent with
+// main/movie.mkv and extras/movie.mkv can report either. That is not a
+// renumber and must not replace the stored mapping.
+func sameNameOtherPath() *debridTypes.Torrent {
+	return &debridTypes.Torrent{
+		Id: "7", Debrid: "torbox", Status: debridTypes.TorrentStatusDownloaded,
+		Files: map[string]debridTypes.File{
+			"movie.mkv": {Id: "5", Name: "movie.mkv", Size: 10, Path: "Pack/extras/movie.mkv", Link: "torbox://7/5"},
+			"notes.txt": {Id: "6", Name: "notes.txt", Size: 1, Path: "Pack/notes.txt", Link: "torbox://7/6"},
+		},
+	}
+}
+
+func mainPlacement() *ProviderEntry {
+	return &ProviderEntry{
+		Provider: "torbox", ID: "7", Status: debridTypes.TorrentStatusDownloaded,
+		Files: map[string]*ProviderFile{
+			"movie.mkv": {Id: "0", Link: "torbox://7/0", Path: "Pack/main/movie.mkv"},
+			"notes.txt": {Id: "1", Link: "torbox://7/1", Path: "Pack/notes.txt"},
+		},
+	}
+}
+
+func TestNeedsUpdateIgnoresSameNameAtAnotherPath(t *testing.T) {
+	p := mainPlacement()
+	delete(p.Files, "notes.txt")
+	if p.NeedsUpdate(sameNameOtherPath()) {
+		t.Fatal("a same-named file at another path was treated as a renumber")
+	}
+}
+
+func TestRefreshKeepsMappingWhenSameNameIsAmbiguous(t *testing.T) {
+	// notes.txt really was renumbered, which triggers the refresh; the
+	// ambiguous movie.mkv mapping must survive it.
+	remote := sameNameOtherPath()
+	e := &Entry{InfoHash: "h", Providers: map[string]*ProviderEntry{"torbox": mainPlacement()}}
+	if !e.Providers["torbox"].NeedsUpdate(remote) {
+		t.Fatal("renumbered notes.txt not detected")
+	}
+	p := e.AddTorrentProvider(remote)
+	if got := p.Files["movie.mkv"]; got.Id != "0" || got.Path != "Pack/main/movie.mkv" {
+		t.Fatalf("ambiguous mapping replaced: %+v", got)
+	}
+	if got := p.Files["notes.txt"]; got.Id != "6" {
+		t.Fatalf("renumbered file kept stale id: %+v", got)
+	}
+	if p.NeedsUpdate(remote) {
+		t.Fatal("placement keeps refreshing")
+	}
+}
