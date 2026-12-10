@@ -545,6 +545,21 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 		info = ItemInfo{}
 	}
 
+	// Cached bytes belong to one provider file. When the provider renumbers
+	// the files of a torrent (TorBox does when it re-caches one), the same
+	// name now maps to another file and the persisted ranges hold the old
+	// file's bytes. Drop them so the next read fetches the right data.
+	// Metadata written before the source was recorded is kept and tagged.
+	source := cacheSource(entry, filename)
+	if info.Source != "" && source != "" && info.Source != source {
+		c.logger.Warn().Str("key", key).Str("cached_source", info.Source).Str("current_source", source).
+			Msg("provider file changed; discarding cached bytes")
+		info = ItemInfo{}
+		if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("failed to remove stale cache data: %w", err)
+		}
+	}
+
 	// Defend against a directory accidentally sitting at cachePath
 	// (interrupted prior run, leftover state).
 	if stat, err := os.Stat(cachePath); err == nil && stat.IsDir() {
@@ -583,6 +598,9 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	}
 
 	info.Size = fileSize
+	if source != "" {
+		info.Source = source
+	}
 	info.ModTime = time.Now()
 	info.ATime = time.Now()
 
@@ -1149,6 +1167,34 @@ type ItemInfo struct {
 	Rs      ranges.Ranges `json:"ranges"` // Downloaded regions
 	ModTime time.Time     `json:"mod_time"`
 	ATime   time.Time     `json:"atime"`
+	// Source names the provider file the bytes came from (provider, torrent
+	// id and file id). Empty in metadata written by older builds.
+	Source string `json:"source,omitempty"`
+}
+
+// cacheSource identifies the provider file behind filename in entry, or ""
+// when the entry has no active provider placement for it (usenet entries,
+// for example, are keyed by name and never renumbered).
+func cacheSource(entry *storage.Entry, filename string) string {
+	if entry == nil {
+		return ""
+	}
+	placement := entry.GetActiveProvider()
+	if placement == nil {
+		return ""
+	}
+	pf := placement.Files[filename]
+	if pf == nil {
+		return ""
+	}
+	id := pf.Id
+	if id == "" {
+		id = pf.Link
+	}
+	if id == "" {
+		return ""
+	}
+	return placement.Provider + ":" + placement.ID + "/" + id
 }
 
 // touch updates access time
