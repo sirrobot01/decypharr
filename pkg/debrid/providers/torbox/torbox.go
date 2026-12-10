@@ -56,6 +56,15 @@ var planSlots = map[string]int{
 	"pro":       10,
 }
 
+// Re-poll knobs for CheckStatus. TorBox can flag a torrent finished before
+// it attaches the file list, so a Downloaded status with zero files is
+// treated as "not ready yet" for a bounded number of re-polls instead of
+// being acted on immediately. Variables so tests can shorten the wait.
+var (
+	emptyFilesRepollAttempts = 3
+	emptyFilesRepollDelay    = 5 * time.Second
+)
+
 type Torbox struct {
 	Host                  string `json:"host"`
 	APIKey                string
@@ -579,7 +588,7 @@ func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torre
 }
 
 func (tb *Torbox) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
-	for {
+	for attempt := 0; ; attempt++ {
 		err := tb.updateTorrentWithClient(tb.submissionClient(), torrent)
 
 		if err != nil || torrent == nil {
@@ -588,6 +597,19 @@ func (tb *Torbox) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 
 		switch torrent.Status {
 		case types.TorrentStatusDownloaded:
+			// TorBox can flag a torrent finished before it attaches the
+			// file list: an instant-cached torrent was observed serving
+			// download_finished=true with an empty files array, the files
+			// themselves appearing seconds later. Acting on Downloaded
+			// with zero files sends the entry through the download
+			// pipeline with nothing to fetch, and that failure is
+			// terminal — the entry is marked errored with no retry — so
+			// re-poll briefly before returning a status the manager will
+			// act on.
+			if len(torrent.Files) == 0 && attempt < emptyFilesRepollAttempts {
+				time.Sleep(emptyFilesRepollDelay)
+				continue
+			}
 			tb.logger.Info().Msgf("Torrent: %s downloaded", torrent.Name)
 			return torrent, nil
 		case types.TorrentStatusDownloading:
