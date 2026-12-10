@@ -63,6 +63,12 @@ func openPersistedItem(t *testing.T, cachedSource, fileID string) (*CacheItem, s
 	return item, dataPath
 }
 
+func cachedSource(item *CacheItem) string {
+	item.metaMu.RLock()
+	defer item.metaMu.RUnlock()
+	return item.info.Source
+}
+
 func cachedBytes(item *CacheItem) int64 {
 	item.metaMu.RLock()
 	defer item.metaMu.RUnlock()
@@ -74,8 +80,11 @@ func TestCacheDropsBytesFromARenumberedFile(t *testing.T) {
 	if got := cachedBytes(item); got != 0 {
 		t.Fatalf("kept %d bytes cached from the old file id", got)
 	}
-	if item.info.Source != "torbox:7/1" {
-		t.Fatalf("source=%q", item.info.Source)
+	if got := item.cache.pool.Stats().DiskInUse; got != 0 {
+		t.Fatalf("dropped bytes still charged to the disk pool: %d", got)
+	}
+	if got := cachedSource(item); got != "torbox:7/1" {
+		t.Fatalf("source=%q", got)
 	}
 }
 
@@ -84,6 +93,9 @@ func TestCacheKeepsBytesFromTheSameFile(t *testing.T) {
 	if cachedBytes(item) == 0 {
 		t.Fatal("dropped cache for an unchanged file")
 	}
+	if got := item.cache.pool.Stats().DiskInUse; got != 64<<10 {
+		t.Fatalf("disk pool=%d, want the kept 64 KiB", got)
+	}
 }
 
 func TestCacheKeepsAndTagsLegacyMetadata(t *testing.T) {
@@ -91,7 +103,7 @@ func TestCacheKeepsAndTagsLegacyMetadata(t *testing.T) {
 	if cachedBytes(item) == 0 {
 		t.Fatal("dropped legacy cache without a recorded source")
 	}
-	if item.info.Source != "torbox:7/1" {
-		t.Fatalf("legacy metadata not tagged: %q", item.info.Source)
+	if got := cachedSource(item); got != "torbox:7/1" {
+		t.Fatalf("legacy metadata not tagged: %q", got)
 	}
 }

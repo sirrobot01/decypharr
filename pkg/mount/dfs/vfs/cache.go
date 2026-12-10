@@ -549,15 +549,21 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	// the files of a torrent (TorBox does when it re-caches one), the same
 	// name now maps to another file and the persisted ranges hold the old
 	// file's bytes. Drop them so the next read fetches the right data.
-	// Metadata written before the source was recorded is kept and tagged.
+	// Metadata written before the source was recorded is kept and tagged
+	// with the current source unchecked, so bytes cached from an earlier
+	// renumber must be cleared by hand before this build first opens them.
 	source := cacheSource(entry, filename)
 	if info.Source != "" && source != "" && info.Source != source {
 		c.logger.Warn().Str("key", key).Str("cached_source", info.Source).Str("current_source", source).
 			Msg("provider file changed; discarding cached bytes")
-		info = ItemInfo{}
+		dropped := info.Rs.Size()
 		if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("failed to remove stale cache data: %w", err)
 		}
+		// Those bytes stay charged to the pool (counted at startup or kept
+		// after a persistent buffer closed) until the owner releases them.
+		c.pool.ReleaseDisk(dropped)
+		info = ItemInfo{}
 	}
 
 	// Defend against a directory accidentally sitting at cachePath
