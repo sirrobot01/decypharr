@@ -266,6 +266,28 @@ func (p *ProviderEntry) NeedsUpdate(remote *debridTypes.Torrent) bool {
 	if len(p.Files) == 0 {
 		return true
 	}
+	// A provider can renumber the files of a torrent it keeps (TorBox does
+	// when it re-caches one). Then the stored id names another file, so a
+	// changed id or link for a file we hold must refresh the placement.
+	// Remote files without a link (download not ready) are skipped, since
+	// the refresh would not store them and would repeat on every cycle.
+	for _, rf := range remote.Files {
+		if rf.Link == "" || rf.Deleted {
+			continue
+		}
+		pf, ok := p.Files[rf.Name]
+		if !ok || pf == nil {
+			continue
+		}
+		if !sameProviderFile(pf.Path, rf.Path) {
+			// Another file with the same base name (listings keep one
+			// file per name), not a renumber: keep the stored mapping.
+			continue
+		}
+		if (rf.Id != "" && pf.Id != rf.Id) || pf.Link != rf.Link {
+			return true
+		}
+	}
 	return false
 }
 
@@ -331,7 +353,17 @@ func (e *Entry) AddTorrentProvider(debridTorrent *debridTypes.Torrent) *Provider
 		Files:    make(map[string]*ProviderFile),
 	}
 
+	previous := e.Providers[debridTorrent.Debrid]
 	for _, f := range debridTorrent.GetFiles() {
+		// When the torrent is the same and the listing now names a
+		// different path under this base name, the two can't be told
+		// apart safely: keep the mapping we already had.
+		if previous != nil && previous.ID == debridTorrent.Id {
+			if old := previous.Files[f.Name]; old != nil && !sameProviderFile(old.Path, f.Path) {
+				providerEntry.Files[f.Name] = old
+				continue
+			}
+		}
 		providerEntry.Files[f.Name] = &ProviderFile{
 			Id:   f.Id,
 			Link: f.Link,
@@ -340,6 +372,17 @@ func (e *Entry) AddTorrentProvider(debridTorrent *debridTypes.Torrent) *Provider
 	}
 	e.Providers[debridTorrent.Debrid] = providerEntry
 	return providerEntry
+}
+
+// sameProviderFile reports whether a stored and a remote path can name the
+// same file. Some provider paths are bare base names, which can't tell two
+// same-named files apart, so only two full paths that differ are treated as
+// different files.
+func sameProviderFile(stored, remote string) bool {
+	if !strings.Contains(stored, "/") || !strings.Contains(remote, "/") {
+		return true
+	}
+	return path.Clean(stored) == path.Clean(remote)
 }
 
 // ActivatePlacement switches the active debrid
