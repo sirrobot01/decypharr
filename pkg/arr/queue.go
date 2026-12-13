@@ -3,6 +3,7 @@ package arr
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -120,6 +121,7 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	rules := config.Get().QueueCleanup.Rules
 	var blocklist, blocklistResearch []int
 	var manualImports []string
+	alreadyImported := s.trackImports(name, items)
 	for _, item := range items {
 		switch resolveQueueAction(item, rules) {
 		case QueueActionBlocklist:
@@ -128,6 +130,9 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 			blocklistResearch = append(blocklistResearch, item.Id)
 		case QueueActionImport:
 			// Sonarr lists a season pack once per episode, all sharing one downloadId.
+			if _, done := alreadyImported[item.DownloadId]; done {
+				continue
+			}
 			if !slices.Contains(manualImports, item.DownloadId) {
 				manualImports = append(manualImports, item.DownloadId)
 			}
@@ -147,9 +152,52 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	for _, downloadID := range manualImports {
 		if err := s.ManualImport(ctx, name, downloadID); err != nil {
 			s.logger.Error().Err(err).Str("arr", name).Msg("Queue cleanup: manual import failed")
+			continue
 		}
+		s.markImported(name, downloadID)
 	}
 	return nil
+}
+
+// trackImports returns the downloads in items that queue cleanup has already
+// sent a manual import for, and forgets those no longer in the queue.
+//
+// A manual import replaces any file the episode or movie already has. If the
+// arr took the command but the download is still in its queue (a pack missing
+// an episode the arr expects, say), importing it again changes nothing except
+// deleting and replacing the same files, every cleanup cycle. So each download
+// is imported once; anything still stuck after that is left for the user.
+func (s *Service) trackImports(name string, items []QueueSchema) map[string]struct{} {
+	s.importsMu.Lock()
+	defer s.importsMu.Unlock()
+	imported := s.imports[name]
+	if len(imported) == 0 {
+		return nil
+	}
+	queued := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		queued[item.DownloadId] = struct{}{}
+	}
+	for downloadID := range imported {
+		if _, ok := queued[downloadID]; !ok {
+			delete(imported, downloadID)
+		}
+	}
+	return maps.Clone(imported)
+}
+
+func (s *Service) markImported(name, downloadID string) {
+	s.importsMu.Lock()
+	defer s.importsMu.Unlock()
+	if s.imports == nil {
+		s.imports = make(map[string]map[string]struct{})
+	}
+	if s.imports[name] == nil {
+		s.imports[name] = make(map[string]struct{})
+	}
+	s.imports[name][downloadID] = struct{}{}
+	s.logger.Info().Str("arr", name).Str("download_id", downloadID).
+		Msg("Queue cleanup: sent manual import; it will not be sent again while the download stays in the queue")
 }
 
 // resolveQueueAction picks what to do with one queue item. Only failed items

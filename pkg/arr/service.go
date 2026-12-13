@@ -27,6 +27,11 @@ type Service struct {
 	mutation *request.Client
 	logger   zerolog.Logger
 	cleanups singleflight.Group
+
+	// importsMu guards imports: per arr, the downloads queue cleanup has
+	// already sent a manual import for.
+	importsMu sync.Mutex
+	imports   map[string]map[string]struct{}
 }
 
 func New() *Service {
