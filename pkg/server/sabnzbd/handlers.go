@@ -2,12 +2,14 @@ package sabnzbd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -83,7 +85,7 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var successCount int
-	var errors []string
+	var failures []string
 
 	if nzoIDs == "failed" {
 		// Delete all failed entries
@@ -107,33 +109,35 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 			continue // Skip empty IDs
 		}
 
-		// Use atomic delete operation
-		if err := s.manager.Queue().Delete(nzoID, true, nil); err != nil {
-			errors = append(errors, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
-		} else {
-			successCount++
+		// SABnzbd reports success for an ID that is already gone. An error
+		// here makes the Arr retry the delete every minute.
+		err := s.manager.Queue().Delete(nzoID, true, nil)
+		if err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
+			failures = append(failures, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
+			continue
 		}
+		successCount++
 	}
 
 	// Return response with success/error information
-	if len(errors) > 0 {
+	if len(failures) > 0 {
 		if successCount == 0 {
 			// All deletions failed
-			s.writeError(w, fmt.Sprintf("All deletions failed: %s", strings.Join(errors, "; ")), http.StatusInternalServerError)
+			s.writeError(w, fmt.Sprintf("All deletions failed: %s", strings.Join(failures, "; ")), http.StatusInternalServerError)
 			return
 		}
 
 		// Partial success
 		s.logger.Warn().
 			Int("success_count", successCount).
-			Int("error_count", len(errors)).
-			Strs("errors", errors).
+			Int("error_count", len(failures)).
+			Strs("errors", failures).
 			Msg("Partial success in queue deletion")
 	}
 
 	response := StatusResponse{
 		Status: true,
-		Error:  strings.Join(errors, "; "),
+		Error:  strings.Join(failures, "; "),
 	}
 	utils.JSONResponse(w, response, http.StatusOK)
 }
@@ -334,7 +338,7 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 		if len(errors) > 0 {
 			errMsg = strings.Join(errors, "; ")
 		}
-		s.writeError(w, errMsg, http.StatusInternalServerError)
+		s.writeEnqueueFailure(w, errMsg)
 		return
 	}
 
@@ -437,7 +441,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		// Parse NZB file
 		nzbID, err := s.addNZBFile(ctx, content, header.Filename, _arr, action)
 		if err != nil {
-			s.writeError(w, fmt.Sprintf("Failed to add NZB file: %s", err.Error()), http.StatusInternalServerError)
+			s.writeEnqueueFailure(w, fmt.Sprintf("Failed to add NZB file: %s", err.Error()))
 			return
 		}
 		if nzbID != "" {
@@ -450,7 +454,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		if len(errors) > 0 {
 			errMsg = strings.Join(errors, "; ")
 		}
-		s.writeError(w, errMsg, http.StatusInternalServerError)
+		s.writeEnqueueFailure(w, errMsg)
 		return
 	}
 
@@ -543,7 +547,7 @@ func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) (H
 	}
 	for _, item := range completed {
 		slot := HistorySlot{
-			Status:      mapStorageStateToSABStatus(item.State),
+			Status:      sabStatus(item.Phase()),
 			Name:        item.Name,
 			NZBName:     item.Name,
 			NzoId:       item.InfoHash,
@@ -557,7 +561,7 @@ func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) (H
 
 	for _, item := range failed {
 		slot := HistorySlot{
-			Status:      mapStorageStateToSABStatus(item.State),
+			Status:      sabStatus(item.Phase()),
 			Name:        item.Name,
 			NZBName:     item.Name,
 			NzoId:       item.InfoHash,
@@ -570,6 +574,14 @@ func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) (H
 	}
 	history.Slots = slots
 	return history, nil
+}
+
+// writeEnqueueFailure reports an NZB that could not be queued (dead NZB,
+// missing articles, unreachable URL). Real SABnzbd answers these with HTTP 200
+// and {"status": false, "error": ...}; a 5xx makes Sonarr/Radarr report a
+// generic "unable to connect" and treat a normal rejection as an outage.
+func (s *SABnzbd) writeEnqueueFailure(w http.ResponseWriter, message string) {
+	s.writeError(w, message, http.StatusOK)
 }
 
 func (s *SABnzbd) writeError(w http.ResponseWriter, message string, status int) {

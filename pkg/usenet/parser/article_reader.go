@@ -6,122 +6,61 @@ import (
 	"io"
 	"sort"
 
-	"github.com/sirrobot01/decypharr/pkg/storage"
-	"github.com/sirrobot01/decypharr/pkg/usenet/types"
+	"golang.org/x/sync/errgroup"
 )
 
-type articleSpan struct {
-	start   int64
-	end     int64
-	segment storage.NZBSegment
-}
-
-// articleReaderAt is a zero-prefetch random-access view over archive volumes.
-// Every body read goes through ArticleSource, so archive libraries share the
-// same deduplication, cache, and concurrency budget as classification.
+// articleReaderAt is a zero-prefetch random-access view over a segment
+// layout. Every body read goes through ArticleSource, so archive listing
+// shares the same deduplication, cache, and concurrency budget as
+// classification.
 type articleReaderAt struct {
 	ctx    context.Context
 	source ArticleSource
-	spans  []articleSpan
-	size   int64
+	layout *segmentLayout
+	// workers caps the concurrent article loads of one read; it matches the
+	// job's broker slots.
+	workers int
 }
 
-func newArticleReaderAt(ctx context.Context, source ArticleSource, volumes []*types.Volume) (*articleReaderAt, int64, error) {
-	if ctx == nil {
-		ctx = context.Background()
+// ReadAt loads the articles under p concurrently.
+func (r *articleReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative archive read offset %d", off)
 	}
-	if source == nil {
-		return nil, 0, fmt.Errorf("article source is nil")
-	}
-	if len(volumes) == 0 {
-		return nil, 0, fmt.Errorf("no archive volumes available")
-	}
-
-	ordered := append([]*types.Volume(nil), volumes...)
-	sort.Slice(ordered, func(i, j int) bool {
-		return ordered[i].Index < ordered[j].Index
-	})
-
-	spanCount := 0
-	for _, volume := range ordered {
-		if volume != nil {
-			spanCount += len(volume.Segments)
-		}
-	}
-	spans := make([]articleSpan, 0, spanCount)
-	var position int64
-	for _, volume := range ordered {
-		if volume == nil {
-			return nil, 0, fmt.Errorf("archive volume is nil")
-		}
-		volumeStart := position
-		for _, segment := range volume.Segments {
-			if segment.MessageID == "" {
-				return nil, 0, fmt.Errorf("archive volume %q has a segment without a message ID", volume.Name)
-			}
-			if segment.Bytes <= 0 {
-				return nil, 0, fmt.Errorf("archive volume %q has non-positive segment size %d", volume.Name, segment.Bytes)
-			}
-			end := position + segment.Bytes
-			if end < position {
-				return nil, 0, fmt.Errorf("archive volume %q size overflows int64", volume.Name)
-			}
-			spans = append(spans, articleSpan{start: position, end: end, segment: segment})
-			position = end
-		}
-		if got := position - volumeStart; got != volume.Size {
-			return nil, 0, fmt.Errorf("archive volume %q segment size %d does not match declared size %d", volume.Name, got, volume.Size)
-		}
-	}
-
-	return &articleReaderAt{ctx: ctx, source: source, spans: spans, size: position}, position, nil
-}
-
-func (r *articleReaderAt) ReadAt(buffer []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, fmt.Errorf("negative archive read offset %d", offset)
-	}
-	if len(buffer) == 0 {
+	if len(p) == 0 {
 		return 0, nil
 	}
-	if offset >= r.size {
+	if off >= r.layout.size {
 		return 0, io.EOF
 	}
-	if err := r.ctx.Err(); err != nil {
+	end := min(off+int64(len(p)), r.layout.size)
+	ends := r.layout.ends
+	first := sort.Search(len(ends), func(i int) bool { return ends[i] > off })
+	last := sort.Search(len(ends), func(i int) bool { return ends[i] >= end })
+
+	bodies := make([][]byte, last-first+1)
+	g, ctx := errgroup.WithContext(r.ctx)
+	g.SetLimit(max(r.workers, 1))
+	for i := range bodies {
+		g.Go(func() (err error) {
+			bodies[i], err = fetchSegmentData(ctx, r.source, r.layout.segments[first+i])
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return 0, err
 	}
 
-	spanIndex := sort.Search(len(r.spans), func(index int) bool {
-		return r.spans[index].end > offset
-	})
 	read := 0
-	position := offset
-	for read < len(buffer) && spanIndex < len(r.spans) {
-		if err := r.ctx.Err(); err != nil {
-			return read, err
+	for i, data := range bodies {
+		segment := r.layout.segments[first+i]
+		if int64(len(data)) != segment.Bytes {
+			return read, fmt.Errorf("archive segment %s has %d of %d decoded bytes", segment.MessageID, len(data), segment.Bytes)
 		}
-		span := r.spans[spanIndex]
-		if position < span.start {
-			return read, fmt.Errorf("archive source has a gap at offset %d", position)
-		}
-		data, err := fetchSegmentData(r.ctx, r.source, span.segment)
-		if err != nil {
-			return read, err
-		}
-		within := position - span.start
-		if within < 0 || within >= int64(len(data)) {
-			return read, fmt.Errorf("archive segment %s offset %d exceeds %d decoded bytes", span.segment.MessageID, within, len(data))
-		}
-		available := min(int64(len(data))-within, span.end-position)
-		count := min(int64(len(buffer)-read), available)
-		copy(buffer[read:read+int(count)], data[within:within+count])
-		read += int(count)
-		position += count
-		if position == span.end {
-			spanIndex++
-		}
+		within := off + int64(read) - (ends[first+i] - segment.Bytes)
+		read += copy(p[read:], data[within:])
 	}
-	if read != len(buffer) {
+	if read != len(p) {
 		return read, io.EOF
 	}
 	return read, nil

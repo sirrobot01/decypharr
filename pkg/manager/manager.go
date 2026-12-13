@@ -16,6 +16,7 @@ import (
 	"github.com/go-co-op/gocron/v2"
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/bandwidth"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -130,6 +131,7 @@ var _ repair.Backend = (*Manager)(nil)
 func New() *Manager {
 	cfg := config.Get()
 	_logger := logger.New("manager")
+	bandwidth.SetLimit(cfg.GetMaxDownloadSpeed())
 
 	strg, err := storage.NewStorage(filepath.Join(config.GetMainPath(), "db"))
 	if err != nil {
@@ -167,7 +169,7 @@ func New() *Manager {
 
 	streamClient := &http.Client{
 		Timeout:   0,
-		Transport: transport,
+		Transport: bandwidth.Transport(transport),
 	}
 
 	usenetTimeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
@@ -358,6 +360,7 @@ func (m *Manager) initJobQueue() {
 		}()
 		defer m.queueRestored.Store(true)
 		m.restoreActiveDownloadJobs()
+		m.removeOrphanStagedNZBs()
 	})
 }
 
@@ -400,11 +403,13 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 			m.jobQueue.Retry(job, 30*time.Second)
 			return
 		}
-		m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type)).Msg("Active download failed")
+		event := m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type))
 		if job.Entry != nil {
+			event = event.Str("name", job.Entry.Name)
 			job.Entry.MarkAsError(err)
 			_ = m.queue.Update(job.Entry)
 		}
+		event.Msg("Active download failed")
 		return
 	}
 	// The worker slot is released as soon as the job is handed off. Waiting

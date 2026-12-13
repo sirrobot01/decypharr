@@ -8,18 +8,6 @@ type Volume struct {
 	Size          int64
 	Segments      []storage.NZBSegment
 	IsEncrypted   bool   // True if data is encrypted
-	EncryptionKey []byte // AES-256 key for decryption (32 bytes)
+	EncryptionKey []byte // AES key: 16 bytes for RAR4, 32 for RAR5 and 7z
 	EncryptionIV  []byte // AES IV for decryption (16 bytes)
-}
-
-// RARVolumePart describes each archive part across volumes (internal parser use only)
-type RARVolumePart struct {
-	Name              string
-	DataOffset        int64
-	PackedSize        int64
-	UnpackedSize      int64
-	Stored            bool
-	Compressed        bool
-	PartNumber        int
-	CompressionMethod string
 }

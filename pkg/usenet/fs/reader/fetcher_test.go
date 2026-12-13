@@ -72,7 +72,7 @@ func TestCancelPendingPrefetchDrainsQueue(t *testing.T) {
 
 func TestPrefetchRangePipelinesAndPublishesEverySegment(t *testing.T) {
 	const depth = 4
-	srv, cache, fetcher, stats := newPipelineTestFetcher(t, depth, func(int) bool { return true })
+	srv, cache, fetcher, stats := newPipelineTestFetcher(t, nntpd.Config{RTT: 10 * time.Millisecond}, depth, func(int) bool { return true })
 
 	fetcher.QueuePrefetchRange(0, depth-1)
 	waitForSegmentState(t, cache, 0, StateOnDisk)
@@ -89,7 +89,7 @@ func TestPrefetchRangePipelinesAndPublishesEverySegment(t *testing.T) {
 
 func TestPrefetchRangePublishesSuccessAfterMissingArticle(t *testing.T) {
 	const depth = 2
-	_, cache, fetcher, stats := newPipelineTestFetcher(t, depth, func(i int) bool { return i == 1 })
+	_, cache, fetcher, stats := newPipelineTestFetcher(t, nntpd.Config{RTT: 10 * time.Millisecond}, depth, func(i int) bool { return i == 1 })
 
 	fetcher.QueuePrefetchRange(0, depth-1)
 	waitForSegmentState(t, cache, 0, StateFailed)
@@ -140,9 +140,9 @@ func TestStreamBodyPipelinePlanPreservesParallelism(t *testing.T) {
 	}
 }
 
-func newPipelineTestFetcher(t *testing.T, depth int, present func(int) bool) (*nntpd.Server, *SegmentCache, *SegmentFetcher, *ReaderStats) {
+func newPipelineTestFetcher(t *testing.T, srvCfg nntpd.Config, depth int, present func(int) bool) (*nntpd.Server, *SegmentCache, *SegmentFetcher, *ReaderStats) {
 	t.Helper()
-	srv, err := nntpd.New(nntpd.Config{RTT: 10 * time.Millisecond})
+	srv, err := nntpd.New(srvCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,6 @@ func newPipelineTestFetcher(t *testing.T, depth int, present func(int) bool) (*n
 	cfg.DiskPath = t.TempDir()
 	cfg.MaxConnections = 2
 	cfg.BodyPipelineDepth = depth
-	cfg.DownloadTimeout = 5 * time.Second
 	stats := &ReaderStats{}
 	cache, err := NewSegmentCache(t.Context(), segments, cfg, stats, zerolog.Nop())
 	if err != nil {
@@ -187,6 +186,25 @@ func newPipelineTestFetcher(t *testing.T, depth int, present func(int) bool) (*n
 	fetcher := NewSegmentFetcher(t.Context(), client, cache, cfg, stats, zerolog.Nop())
 	t.Cleanup(fetcher.Close)
 	return srv, cache, fetcher, stats
+}
+
+func TestStopPrefetchAbortsBatchInFlight(t *testing.T) {
+	// At 32 KiB/s a 64 KiB segment takes two seconds to arrive.
+	srv, cache, fetcher, _ := newPipelineTestFetcher(t, nntpd.Config{Bandwidth: 32 << 10}, 2, func(int) bool { return true })
+	fetcher.QueuePrefetchRange(0, 1)
+	waitForSegmentState(t, cache, 0, StateFetching)
+
+	started := time.Now()
+	fetcher.StopPrefetch()
+	waitForCondition(t, func() bool {
+		return cache.GetState(0) == StateEmpty && cache.GetState(1) == StateEmpty
+	})
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("read-ahead stopped after %s, want well under the two seconds a body takes", elapsed)
+	}
+	if n := srv.CompletedBodies.Load(); n != 0 {
+		t.Fatalf("completed bodies = %d, want 0", n)
+	}
 }
 
 func waitForSegmentState(t *testing.T, cache *SegmentCache, segIdx int, want SegmentState) {
@@ -260,5 +278,116 @@ func TestSeekAbandonedWindow(t *testing.T) {
 					tc.prevEnd, tc.startSeg, tc.endSeg, a, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestQueuedPrefetchDoesNotHoldSegment: read-ahead that waits for a
+// connection must leave its segment unclaimed, so a blocked read fetches it
+// at demand priority instead of waiting behind the read-ahead.
+func TestQueuedPrefetchDoesNotHoldSegment(t *testing.T) {
+	srv, err := nntpd.New(nntpd.Config{RTT: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	const segmentSize = 64 * 1024
+	messageID := "<queued-0@nntpd>"
+	srv.AddArticle(messageID, nntpd.Encode(nntpd.Pattern(0, segmentSize), "queued.bin", 1, segmentSize, 0))
+	segments := []SegmentMeta{{MessageID: messageID, Number: 1, Bytes: segmentSize, EndOffset: segmentSize - 1}}
+
+	host, port := srv.Addr()
+	client, err := nntp.NewClient(&config.Config{Usenet: config.Usenet{Providers: []config.UsenetProvider{{
+		Host: host, Port: port, MaxConnections: 1,
+	}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	cfg := DefaultConfig()
+	cfg.DiskPath = t.TempDir()
+	cfg.MaxConnections = 2
+	stats := &ReaderStats{}
+	cache, err := NewSegmentCache(t.Context(), segments, cfg, stats, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	fetcher := NewSegmentFetcher(t.Context(), client, cache, cfg, stats, zerolog.Nop())
+	t.Cleanup(fetcher.Close)
+
+	// Hold the only connection.
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = client.ExecuteWithFailover(t.Context(), nntp.WorkloadDownload, func(*nntp.Connection) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+
+	fetcher.QueuePrefetch(0)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool := client.Stats()["pool"].(map[string]any)
+		if pool["waiting"].(map[string]int)[nntp.WorkloadStreamPrefetch.String()] == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("prefetch never queued for a connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if state := cache.GetState(0); state != StateEmpty {
+		t.Fatalf("segment state while prefetch waits = %s, want Empty", state)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- fetcher.Fetch(t.Context(), 0) }()
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("demand fetch: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("demand fetch did not finish")
+	}
+	if state := cache.GetState(0); state != StateOnDisk {
+		t.Fatalf("segment state = %s, want OnDisk", state)
+	}
+}
+
+// A fast consumer with the same bytes ahead as a slow one is closer to a
+// stall, so its lead is shorter.
+func TestLeadUsesConsumeRate(t *testing.T) {
+	slow := newTestFetcher(t, 10)
+	fast := newTestFetcher(t, 10)
+	slow.cache.consumeRate.Store(1000)
+	fast.cache.consumeRate.Store(4000)
+
+	if got, want := slow.lead(4), 4*time.Second; got != want {
+		t.Fatalf("slow lead = %s, want %s", got, want)
+	}
+	if got, want := fast.lead(4), time.Second; got != want {
+		t.Fatalf("fast lead = %s, want %s", got, want)
+	}
+}
+
+func TestConsumedFloorMeasuresRate(t *testing.T) {
+	sf := newTestFetcher(t, 10)
+	sf.cache.SetConsumedFloor(0)
+	// Move the last measurement two seconds back instead of sleeping.
+	sf.cache.rateAt.Add(-int64(2 * time.Second))
+	sf.cache.SetConsumedFloor(4000)
+
+	if got := sf.cache.consumeRate.Load(); got < 1900 || got > 2000 {
+		t.Fatalf("rate = %d B/s, want about 2000", got)
+	}
+	// A seek back starts a new measurement and keeps the last rate.
+	sf.cache.SetConsumedFloor(1000)
+	if got := sf.cache.consumeRate.Load(); got < 1900 || got > 2000 {
+		t.Fatalf("rate after seek = %d B/s, want it kept", got)
 	}
 }

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "small.mkv",
+    "internal_path": "small.mkv",
+    "size": 98304,
+    "file_type": "zip",
+    "stored": true,
+    "encrypted": false,
+    "sha256": "aecd15affacb304fc748f7d51af648bde5e429778b7a3a5e9a63680d1f6ef213",
+    "segments": [
+      "0066021ec23aa38c@golden 8125 0 8124 67",
+      "553f1c11328c91bb@golden 8192 8125 16316 0",
+      "73aa072d94f70723@golden 8192 16317 24508 0",
+      "4b20b36d3c61e58f@golden 8192 24509 32700 0",
+      "1240f211c8523b5c@golden 8192 32701 40892 0",
+      "22c37e8328b6b901@golden 8192 40893 49084 0",
+      "ef96bebdb50d57c4@golden 8192 49085 57276 0",
+      "0fa6015508a11611@golden 8192 57277 65468 0",
+      "623e2686ce439d4f@golden 8192 65469 73660 0",
+      "cf978fb3d04bbbbf@golden 8192 73661 81852 0",
+      "4a2442cc7491523d@golden 8192 81853 90044 0",
+      "f0944ca49af5efe8@golden 8192 90045 98236 0",
+      "0be0b9b8f47f6b18@golden 67 98237 98303 0"
+    ]
+  }
+]

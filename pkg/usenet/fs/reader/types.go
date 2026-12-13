@@ -124,9 +124,6 @@ type Config struct {
 	// connection. One disables pipelining (default: 2, maximum: 4).
 	BodyPipelineDepth int
 
-	// DownloadTimeout is the timeout for a single segment download (default: 60s).
-	DownloadTimeout time.Duration
-
 	// MaxRetries is the maximum retry attempts for failed downloads (default: 3).
 	MaxRetries int
 
@@ -140,7 +137,6 @@ func DefaultConfig() Config {
 		MaxConnections:    8,
 		PrefetchAhead:     8,
 		BodyPipelineDepth: appconfig.DefaultBodyPipelineDepth,
-		DownloadTimeout:   60 * time.Second,
 		MaxRetries:        3,
 		RetryDelay:        time.Second,
 		Retention:         RetentionWindow,
@@ -156,8 +152,12 @@ func DefaultConfig() Config {
 func PrefetchAheadSegments(readAheadBytes int64, segments []SegmentMeta) int {
 	const (
 		fallbackSegBytes = 750 * 1024 // typical usenet segment
-		minAhead         = 16
-		maxAhead         = 256 // matches the prefetch channel depth
+		// minAhead keeps enough fetches in flight when segments are large.
+		// Each segment arrives whole on one connection, so a 64MB window of
+		// 4MB segments gives 16 connections; on a slow link that only matches
+		// playback and never builds a buffer.
+		minAhead = 32
+		maxAhead = 256
 	)
 	if readAheadBytes <= 0 {
 		return 0
@@ -166,11 +166,7 @@ func PrefetchAheadSegments(readAheadBytes int64, segments []SegmentMeta) int {
 	if len(segments) > 0 && segments[0].Bytes > 0 {
 		segBytes = segments[0].Bytes
 	}
-	ahead := max(int(readAheadBytes/segBytes), minAhead)
-	if ahead > maxAhead {
-		ahead = maxAhead
-	}
-	return ahead
+	return min(max(int(readAheadBytes/segBytes), minAhead), maxAhead)
 }
 
 // Option is a functional option for configuring StreamingReader.
@@ -230,19 +226,12 @@ func WithBodyPipelineDepth(depth int) Option {
 	}
 }
 
-// WithDownloadTimeout sets the timeout for a single segment download.
-func WithDownloadTimeout(d time.Duration) Option {
-	return func(c *Config) {
-		c.DownloadTimeout = d
-	}
-}
-
 // EncryptionConfig holds encryption parameters for decrypting segment data.
 type EncryptionConfig struct {
 	// Enabled indicates whether encryption is active.
 	Enabled bool
 
-	// Key is the AES-256 encryption key (32 bytes).
+	// Key is the AES key: 16 bytes for RAR4, 32 for RAR5 and 7z.
 	Key []byte
 
 	// IV is the initial vector for CBC mode (16 bytes).
@@ -275,6 +264,9 @@ type ReaderStats struct {
 	PrefetchHits      atomic.Int64
 	PrefetchMisses    atomic.Int64
 	PrefetchCancelled atomic.Int64 // hints dropped because a seek abandoned their window
+
+	// FilledHoles counts missing articles served as zeros.
+	FilledHoles atomic.Int64
 }
 
 // Snapshot returns a copy of the current stats.
@@ -295,6 +287,7 @@ func (s *ReaderStats) Snapshot() map[string]int64 {
 		"prefetch_hits":      s.PrefetchHits.Load(),
 		"prefetch_misses":    s.PrefetchMisses.Load(),
 		"prefetch_cancelled": s.PrefetchCancelled.Load(),
+		"filled_holes":       s.FilledHoles.Load(),
 	}
 }
 

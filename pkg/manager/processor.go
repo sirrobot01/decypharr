@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -26,7 +27,31 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 		return fmt.Errorf("arr is required")
 	}
 
-	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), func() error {
+	key := torrentSubmissionKey(importReq)
+	// A failed queue entry is never processed again. Drop it (and its
+	// submission-gate key) so the arr's re-grab of the same hash starts over
+	// instead of being swallowed as a duplicate until restart.
+	if existing, err := m.queue.GetTorrent(importReq.Magnet.InfoHash); err == nil && existing.State == storage.EntryStateError {
+		if err := m.queue.Delete(existing.InfoHash, false, nil); err != nil {
+			return fmt.Errorf("failed to remove failed queue entry: %w", err)
+		}
+		m.torrentSubmissions.forget(key)
+	}
+
+	// A hash submitted within the dedup window is not resubmitted (#308). While
+	// it is still queued, the duplicate add is an idempotent success below. If
+	// it has been deleted since, nothing would be queued, so a success would
+	// report a torrent the client can never find: refuse with a retryable
+	// error instead. The window still slides, exactly as for a suppressed
+	// duplicate, so an Arr re-grab loop gains nothing from deleting first.
+	if _, err := m.queue.GetTorrent(importReq.Magnet.InfoHash); err != nil && m.torrentSubmissions.suppressed(key) {
+		return customerror.NewError(
+			fmt.Errorf("%s was submitted less than %s ago and has been removed since; not resubmitting yet", importReq.Magnet.InfoHash, torrentSubmissionDedupWindow),
+			http.StatusConflict, "recently_submitted", false, false,
+		).Retryable()
+	}
+
+	return m.torrentSubmissions.Do(ctx, key, func() error {
 		// qBittorrent treats adding an existing hash as an idempotent success.
 		// Check again inside the singleflight call so concurrent requests cannot
 		// both pass the lookup and submit the same hash to a provider.
@@ -277,20 +302,33 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 
 	dbT, err := client.CheckStatus(debridTorrent)
 	if err != nil {
+		terminal := customerror.IsTerminalTorrentError(err)
+		if !terminal && !errors.Is(err, customerror.TorrentNotFoundError) {
+			// The check failed, not the torrent. The next tick polls it again.
+			m.logger.Warn().Err(err).Str("name", entry.Name).Msg("Status check failed, retrying on next tick")
+			return
+		}
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error checking status")
 		entry.MarkAsError(err)
 		_ = m.queue.Update(entry)
 
 		// Delete from debrid on error
-		go func() {
-			if dbT != nil && dbT.Id != "" {
-				_ = client.DeleteTorrent(dbT.Id)
-			}
-		}()
+		if terminal {
+			go func() {
+				if dbT != nil && dbT.Id != "" {
+					_ = client.DeleteTorrent(dbT.Id)
+				}
+			}()
+		}
 		return
 	}
 
 	debridTorrent = dbT
+
+	// A provider can hand back a new id, e.g. TorBox once a queued add starts.
+	if debridTorrent != nil && debridTorrent.Id != "" {
+		placement.ID = debridTorrent.Id
+	}
 
 	if debridTorrent == nil {
 		m.logger.Error().Str("name", entry.Name).Msg("Provider entry not found")
@@ -480,11 +518,11 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		}
 		_logger := db.Logger()
 		_logger.Info().
-			Str("Provider", db.Config().Name).
-			Str("Arr", importRequest.Arr.Name).
-			Str("Hash", debridTorrent.InfoHash).
-			Str("Name", debridTorrent.Name).
-			Str("Action", string(importRequest.Action)).
+			Str("provider", db.Config().Name).
+			Str("arr", importRequest.Arr.Name).
+			Str("hash", debridTorrent.InfoHash).
+			Str("name", debridTorrent.Name).
+			Str("action", string(importRequest.Action)).
 			Msg("Processing torrent")
 
 		dbt, err := db.SubmitMagnet(debridTorrent)
@@ -508,6 +546,15 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			m.hearsay.RecordAdd(decision, false)
 		}
 		if err != nil && torrent != nil && torrent.Id != "" {
+			if !customerror.IsTerminalTorrentError(err) {
+				// The provider accepted the torrent, so it stays there. The
+				// queue finds its real state on the next tick.
+				_logger.Warn().Err(err).Str("id", torrent.Id).Msg("Status check failed after submit, keeping torrent")
+				m.hearsay.DiscardAdd(decision)
+				torrent.Debrid = db.Config().Name
+				torrent.Status = debridTypes.TorrentStatusDownloading
+				return torrent, nil
+			}
 			// Delete the torrent if it was not downloaded
 			go func(id string) {
 				_ = db.DeleteTorrent(id)

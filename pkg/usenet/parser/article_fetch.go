@@ -87,12 +87,6 @@ func fetchFileHeaderPrefix(ctx context.Context, source ArticleSource, file manif
 	return nil, lastErr
 }
 
-// fetchFileHeader obtains yEnc topology while allowing any healthy part to
-// stand in for a missing first article.
-func fetchFileHeader(ctx context.Context, source ArticleSource, file manifest.File) (*nntp.YencMetadata, error) {
-	return fetchFileHeaderPrefix(ctx, source, file, metadataOnly)
-}
-
 // fetchSegmentData returns exactly the decoded bytes described by segment.
 func fetchSegmentData(ctx context.Context, source ArticleSource, segment storage.NZBSegment) ([]byte, error) {
 	body, err := source.Body(ctx, segment.MessageID)

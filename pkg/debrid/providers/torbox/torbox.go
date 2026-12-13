@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
@@ -31,6 +32,24 @@ import (
 	"go.uber.org/ratelimit"
 )
 
+const (
+	profileCacheDuration = time.Hour
+
+	// defaultAddPause applies when TorBox refuses an add without Retry-After.
+	defaultAddPause = 5 * time.Minute
+
+	// downloadPresentMaxAge bounds how stale a repair answer can be, and
+	// downloadPresentMinAge bounds how often a miss can trigger a new listing.
+	downloadPresentMaxAge = 5 * time.Minute
+	downloadPresentMinAge = 30 * time.Second
+
+	// queuedPrefix marks a Torrent.Id that is a TorBox queued id.
+	queuedPrefix = "queued:"
+)
+
+// stateNote matches the note in a state such as "stalled (no seeds)".
+var stateNote = regexp.MustCompile(`\s*\(.*?\)\s*`)
+
 var planSlots = map[string]int{
 	"essential": 3,
 	"standard":  5,
@@ -46,10 +65,12 @@ type Torbox struct {
 	submitClient          *request.Client
 	logger                zerolog.Logger
 	Profile               *types.Profile
+	profileFetched        time.Time
 	config                config.Debrid
-	downloadPresentCache  sync.Map
+	downloadPresent       map[string]bool // torrent id -> download_present
+	downloadPresentAt     time.Time
 	downloadPresentMu     sync.Mutex
-	downloadPresentLoaded bool
+	addPause              request.Throttle
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, error) {
@@ -84,10 +105,14 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		}
 	}
 
+	accounts := account.NewManager(dc, submitRL, _log)
+	throttle := accounts.Throttle(dc.APIKey)
+
 	newClient := func(rateLimiter ratelimit.Limiter) *request.Client {
 		opts := []request.ClientOption{
 			request.WithHeaders(headers),
 			request.WithRateLimiter(rateLimiter),
+			request.WithThrottle(throttle),
 			request.WithMaxRetries(cfg.Retries),
 			request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway),
 			request.WithLogger(_log),
@@ -106,7 +131,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	tb := &Torbox{
 		Host:                  "https://api.torbox.app/v1",
 		APIKey:                dc.APIKey,
-		accountsManager:       account.NewManager(dc, submitRL, _log),
+		accountsManager:       accounts,
 		config:                dc,
 		autoExpiresLinksAfter: autoExpiresLinksAfter,
 		client:                newClient(mainRL),
@@ -165,21 +190,6 @@ func (tb *Torbox) doGetWithClient(ctx context.Context, client *request.Client, e
 	if err != nil {
 		return nil, err
 	}
-
-	return client.DoJSON(req, result)
-}
-
-func (tb *Torbox) doPostFormWithClient(client *request.Client, endpoint string, formData map[string]string, result any) (*http.Response, error) {
-	form := url.Values{}
-	for k, v := range formData {
-		form.Set(k, v)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, tb.Host+endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	return client.DoJSON(req, result)
 }
@@ -247,61 +257,151 @@ func (tb *Torbox) IsAvailable(hashes []string) (map[string]bool, error) {
 	return result, nil
 }
 
-func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
-	var data AddMagnetResponse
-
-	formData := map[string]string{
-		"magnet": torrent.Magnet.Link,
+// createTorrentRequest builds a createtorrent request. A .torrent upload goes
+// first, because a private torrent cannot be recreated from its magnet.
+func (tb *Torbox) createTorrentRequest(torrent *types.Torrent) (*http.Request, error) {
+	endpoint := tb.Host + "/api/torrents/createtorrent"
+	if !torrent.Magnet.IsTorrent() {
+		form := url.Values{"magnet": {torrent.Magnet.Link}}
+		if !torrent.DownloadUncached {
+			form.Set("add_only_if_cached", "true")
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req, nil
 	}
-	if !torrent.DownloadUncached {
-		formData["add_only_if_cached"] = "true"
-	}
 
-	resp, err := tb.doPostFormWithClient(tb.submissionClient(), "/api/torrents/createtorrent", formData, &data)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", cmp.Or(torrent.Filename, torrent.Magnet.Name, "upload")+".torrent")
 	if err != nil {
 		return nil, err
 	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+	if _, err := part.Write(torrent.Magnet.File); err != nil {
+		return nil, err
 	}
+	if !torrent.DownloadUncached {
+		if err := writer.WriteField("add_only_if_cached", "true"); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	return req, nil
+}
+
+func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
+	if wait := tb.addPause.Remaining(); wait > 0 {
+		return nil, &request.ThrottledError{RetryAfter: wait}
+	}
+
+	// Adds have a tight limit of their own, so a cached-only add asks first.
+	// This only trusts "no": TorBox can report content as cached that it will
+	// not serve, and a failed check must not block the add.
+	if !torrent.DownloadUncached && torrent.InfoHash != "" {
+		available, err := tb.IsAvailable([]string{torrent.InfoHash})
+		if err != nil {
+			tb.logger.Debug().Err(err).Str("hash", torrent.InfoHash).Msg("Cache check failed, submitting anyway")
+		} else if !available[torrent.InfoHash] {
+			return nil, fmt.Errorf("torrent %s: %w", torrent.InfoHash, customerror.TorrentNotCachedError)
+		}
+	}
+
+	req, err := tb.createTorrentRequest(torrent)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := tb.submissionClient().DoOnce(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	// This limit covers adds only, so streaming and listing keep running.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		wait := cmp.Or(request.RetryAfter(resp), defaultAddPause)
+		if tb.addPause.Trip(wait) {
+			tb.logger.Warn().Dur("retry_after", wait).Msg("TorBox add limit reached, pausing torrent adds")
+		}
+		return nil, &request.ThrottledError{RetryAfter: wait}
+	}
+
+	// TorBox explains refusals in the body, whatever the status.
+	var data AddMagnetResponse
+	decodeErr := request.DecodeJSON(resp, &data)
+	switch data.Error {
+	case "ACTIVE_LIMIT":
+		return nil, customerror.TooManyActiveDownloadsError
+	case "DOWNLOAD_TOO_LARGE", "BOZO_TORRENT", "PLAN_RESTRICTED_FEATURE":
+		return nil, fmt.Errorf("torrent %s: %v: %s: %w", torrent.InfoHash, data.Error, data.Detail, customerror.TorrentFailedError)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("torbox API error: Status: %d: %v: %s", resp.StatusCode, data.Error, data.Detail)
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	// An array response can list several torrents; take the one for this hash.
-	var id int
+	var id, queuedId int
 	for _, added := range data.Data {
 		if len(data.Data) == 1 || strings.EqualFold(added.Hash, torrent.InfoHash) {
 			id = cmp.Or(added.TorrentId, added.Id)
+			queuedId = added.QueuedId
 			break
 		}
 	}
-	if id == 0 {
-		return nil, fmt.Errorf("error adding torrent")
+	switch {
+	case id != 0:
+		torrent.Id = strconv.Itoa(id)
+	case queuedId != 0:
+		// At the active download limit TorBox queues the add and starts it when
+		// a slot frees up. Track it by its queued id until it gets a torrent id.
+		tb.logger.Info().Str("hash", torrent.InfoHash).Int("queued_id", queuedId).Msg("TorBox queued the torrent (active download limit)")
+		torrent.Id = queuedPrefix + strconv.Itoa(queuedId)
+	case !torrent.DownloadUncached:
+		return nil, fmt.Errorf("torrent %s: %w", torrent.InfoHash, customerror.TorrentNotCachedError)
+	default:
+		return nil, fmt.Errorf("error adding torrent: %v: %s", data.Error, data.Detail)
 	}
-	torrent.Id = strconv.Itoa(id)
 	torrent.Debrid = tb.config.Name
 	torrent.Added = time.Now()
 
 	return torrent, nil
 }
 
+// getTorboxStatus maps download_state. Only a state TorBox documents as failed
+// is an error, because an error removes the torrent. Every other state, known
+// or new, is a download in progress: "stalled" and "checking" are healthy.
 func (tb *Torbox) getTorboxStatus(status string, finished bool) types.TorrentStatus {
+	state := strings.ToLower(strings.TrimSpace(stateNote.ReplaceAllString(status, "")))
+
+	switch state {
+	case "failed", "expired", "missing", "reported missing":
+		return types.TorrentStatusError
+	case "completed", "cached", "uploading", "downloaded":
+		return types.TorrentStatusDownloaded
+	}
 	if finished {
 		return types.TorrentStatusDownloaded
 	}
-	status = regexp.MustCompile(`\s*\(.*?\)\s*`).ReplaceAllString(status, "")
-
-	switch status {
-	case "paused", "downloading", "checkingResumeData", "metaDL", "pausedUP",
-		"queuedUP", "checkingUP", "forcedUP", "allocating", "pausedDL",
-		"queuedDL", "checkingDL", "forcedDL", "moving", "incomplete", "queued":
-		return types.TorrentStatusDownloading
-	case "completed", "cached", "uploading", "downloaded":
-		return types.TorrentStatusDownloaded
-	default:
-		return types.TorrentStatusError
-	}
+	return types.TorrentStatusDownloading
 }
 
 func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
+	if strings.HasPrefix(torrentId, queuedPrefix) {
+		t := &types.Torrent{Id: torrentId, Debrid: tb.config.Name, Files: make(map[string]types.File)}
+		return t, tb.updateQueued(tb.client, t)
+	}
 	var res InfoResponse
 
 	resp, err := tb.doGet("/api/torrents/mylist", map[string]string{"id": torrentId}, &res)
@@ -309,6 +409,9 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 		return nil, err
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, customerror.TorrentNotFoundError
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 	}
@@ -367,11 +470,14 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 }
 
 func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
+	present := make(map[string]bool)
 	offset := 0
-	total := 0
 	for {
 		var res TorrentsListResponse
-		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
+		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{
+			"bypass_cache": "true",
+			"offset":       strconv.Itoa(offset),
+		}, &res)
 		if err != nil {
 			return err
 		}
@@ -382,12 +488,13 @@ func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
 			break
 		}
 		for _, t := range *res.Data {
-			tb.downloadPresentCache.Store(strconv.Itoa(t.Id), t.DownloadPresent)
+			present[strconv.Itoa(t.Id)] = t.DownloadPresent
 		}
-		total += len(*res.Data)
 		offset += len(*res.Data)
 	}
-	tb.logger.Info().Int("count", total).Msg("loaded download_present cache for repair")
+	tb.downloadPresent = present
+	tb.downloadPresentAt = time.Now()
+	tb.logger.Debug().Int("count", len(present)).Msg("Loaded TorBox download_present snapshot")
 	return nil
 }
 
@@ -396,17 +503,28 @@ func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 }
 
 func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torrent) error {
+	if strings.HasPrefix(t.Id, queuedPrefix) {
+		return tb.updateQueued(client, t)
+	}
 	var res InfoResponse
 
-	resp, err := tb.doGetWithClient(context.Background(), client, "/api/torrents/mylist", map[string]string{"id": t.Id}, &res)
+	resp, err := tb.doGetWithClient(context.Background(), client, "/api/torrents/mylist", map[string]string{"id": t.Id, "bypass_cache": "true"}, &res)
 	if err != nil {
 		return err
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 	}
 	data := res.Data
+	if resp.StatusCode == http.StatusNotFound || data == nil || data.Id == 0 {
+		// TorBox can move a new torrent into its queue, so its id stops
+		// resolving. Look for it by hash before calling it gone.
+		if t.InfoHash != "" {
+			return tb.updateQueued(client, t)
+		}
+		return customerror.TorrentNotFoundError
+	}
 	name := data.Name
 
 	t.Name = name
@@ -478,12 +596,87 @@ func (tb *Torbox) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 			}
 			return torrent, nil
 		default:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+			return torrent, fmt.Errorf("torrent %s: %w", torrent.Name, customerror.TorrentFailedError)
 		}
 	}
 }
 
+func (tb *Torbox) getQueued(client *request.Client) ([]queuedItem, error) {
+	var res QueuedResponse
+	resp, err := tb.doGetWithClient(context.Background(), client, "/api/queued/getqueued", map[string]string{"type": "torrent", "bypass_cache": "true"}, &res)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+	}
+	if res.Data == nil {
+		return nil, nil
+	}
+	return *res.Data, nil
+}
+
+// updateQueued resolves a torrent that has no usable torrent id. It is either
+// still queued, which reports as downloading at 0%, or it started and takes
+// its torrent id.
+func (tb *Torbox) updateQueued(client *request.Client, t *types.Torrent) error {
+	queuedId, _ := strconv.Atoi(strings.TrimPrefix(t.Id, queuedPrefix))
+	queued, err := tb.getQueued(client)
+	if err != nil {
+		return err
+	}
+	for _, q := range queued {
+		if (queuedId != 0 && q.Id == queuedId) || (t.InfoHash != "" && strings.EqualFold(q.Hash, t.InfoHash)) {
+			t.Id = queuedPrefix + strconv.Itoa(q.Id)
+			t.InfoHash = cmp.Or(q.Hash, t.InfoHash)
+			t.Name = cmp.Or(t.Name, q.Name)
+			t.Status = types.TorrentStatusDownloading
+			t.Progress = 0
+			t.Debrid = tb.config.Name
+			return nil
+		}
+	}
+	if t.InfoHash == "" {
+		return customerror.TorrentNotFoundError
+	}
+	for offset := 0; ; {
+		torrents, err := tb.getTorrents(offset)
+		if err != nil {
+			return err
+		}
+		if len(torrents) == 0 {
+			return customerror.TorrentNotFoundError
+		}
+		for _, active := range torrents {
+			if !strings.EqualFold(active.InfoHash, t.InfoHash) || active.Id == "" {
+				continue
+			}
+			if active.Id == t.Id {
+				return fmt.Errorf("torbox: torrent %s is listed but its id does not resolve", t.Id)
+			}
+			t.Id = active.Id
+			return tb.updateTorrentWithClient(client, t)
+		}
+		offset += len(torrents)
+	}
+}
+
 func (tb *Torbox) DeleteTorrent(torrentId string) error {
+	if after, ok := strings.CutPrefix(torrentId, queuedPrefix); ok {
+		id, err := strconv.Atoi(after)
+		if err != nil {
+			return fmt.Errorf("invalid TorBox queued id %q: %w", torrentId, err)
+		}
+		resp, err := tb.doPostJSON("/api/queued/controlqueued", map[string]any{"queued_id": id, "operation": "delete"}, nil)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+		}
+		tb.logger.Info().Msgf("Queued torrent %s deleted from Torbox", after)
+		return nil
+	}
 	id, err := strconv.Atoi(torrentId)
 	if err != nil {
 		return fmt.Errorf("invalid TorBox torrent id %q: %w", torrentId, err)
@@ -514,34 +707,49 @@ func (tb *Torbox) GetDownloadLink(ctx context.Context, id string, file *types.Fi
 	return tb.accountsManager.GetDownloadLink(ctx, id, file, tb.fetchDownloadLink)
 }
 
-func (tb *Torbox) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
-	query := url.Values{}
-	query.Set("token", account.Token)
-	query.Set("torrent_id", id)
-	query.Set("file_id", file.Id)
-	query.Set("redirect", "true")
-
-	downloadURL := fmt.Sprintf("%s/api/torrents/requestdl?%s", tb.Host, query.Encode())
-
-	// Resolve the CDN URL once through the rate-limited client. Streaming the
-	// redirect URL makes every range read a requestdl call against the
-	// account-wide API limit. An expired CDN URL is refetched like any link;
-	// on failure the redirect URL still works.
-	client := account.Client()
+// requestLink resolves the CDN URL of a file. Streaming the CDN URL keeps range
+// reads off the API, so a failure here stays a failure: a redirect URL cached in
+// its place would spend one requestdl call on every read for the life of the link.
+func (tb *Torbox) requestLink(ctx context.Context, acc *account.Account, id string, file *types.File) (string, error) {
+	client := acc.Client()
 	if client == nil {
 		client = tb.client
 	}
+
+	query := url.Values{}
+	query.Set("token", acc.Token)
+	query.Set("torrent_id", id)
+	query.Set("file_id", file.Id)
+	query.Set("redirect", "false")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.Host+"/api/torrents/requestdl?"+query.Encode(), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	// TorBox explains refusals in the body, whatever the status.
 	var res DownloadLinksResponse
-	resp, err := tb.doGetWithClient(ctx, client, "/api/torrents/requestdl", map[string]string{
-		"token":      account.Token,
-		"torrent_id": id,
-		"file_id":    file.Id,
-		"redirect":   "false",
-	}, &res)
-	if err == nil && resp.StatusCode == http.StatusOK && res.Success && res.Data != nil && strings.HasPrefix(*res.Data, "http") {
-		downloadURL = *res.Data
-	} else {
-		tb.logger.Debug().Err(err).Str("torrent_id", id).Msg("requestdl redirect=false failed, using redirect URL")
+	decodeErr := request.DecodeJSON(resp, &res)
+	if resp.StatusCode == http.StatusNotFound || res.Error == "ITEM_NOT_FOUND" {
+		return "", customerror.HosterUnavailableError
+	}
+	if resp.StatusCode == http.StatusOK && res.Success && res.Data != nil && strings.HasPrefix(*res.Data, "http") {
+		return *res.Data, nil
+	}
+	if decodeErr != nil {
+		return "", fmt.Errorf("torbox requestdl: status %d: %w", resp.StatusCode, decodeErr)
+	}
+	return "", fmt.Errorf("torbox requestdl: status %d: %v: %s", resp.StatusCode, res.Error, res.Detail)
+}
+
+func (tb *Torbox) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
+	link, err := tb.requestLink(ctx, account, id, file)
+	if err != nil {
+		return types.DownloadLink{}, err
 	}
 
 	now := time.Now()
@@ -550,9 +758,9 @@ func (tb *Torbox) fetchDownloadLink(ctx context.Context, account *account.Accoun
 	dl := types.DownloadLink{
 		Filename:     file.Name,
 		Size:         file.Size,
-		Token:        tb.APIKey,
+		Token:        account.Token,
 		Link:         file.Link,
-		DownloadLink: downloadURL,
+		DownloadLink: link,
 		Debrid:       tb.config.Name,
 		Id:           file.Id,
 		Generated:    now,
@@ -660,42 +868,37 @@ func (tb *Torbox) RefreshDownloadLinks() error {
 	return tb.accountsManager.RefreshLinks(tb.fetchDownloadLinks)
 }
 
+// CheckFile checks a torrent against a snapshot of the account, so a repair
+// sweep costs one listing and not one call per file.
 func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tb.downloadPresentMu.Lock()
-	if err := ctx.Err(); err != nil {
-		tb.downloadPresentMu.Unlock()
-		return err
-	}
-	if !tb.downloadPresentLoaded {
-		if err := tb.loadDownloadPresent(ctx); err != nil {
-			tb.downloadPresentMu.Unlock()
-			return err
-		}
-		tb.downloadPresentLoaded = true
-	}
-	tb.downloadPresentMu.Unlock()
-
 	torrentID := link
 	if after, ok := strings.CutPrefix(link, "torbox://"); ok {
-		parts := strings.SplitN(after, "/", 2)
-		if len(parts) > 0 {
-			torrentID = parts[0]
-		}
+		torrentID, _, _ = strings.Cut(after, "/")
 	}
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if present, ok := tb.downloadPresentCache.Load(torrentID); ok {
-		if !present.(bool) {
-			return customerror.HosterUnavailableError
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	if time.Since(tb.downloadPresentAt) > downloadPresentMaxAge {
+		if err := tb.loadDownloadPresent(ctx); err != nil {
+			return err
 		}
-		return nil
 	}
-	return customerror.HosterUnavailableError
+	present, known := tb.downloadPresent[torrentID]
+	if !known && time.Since(tb.downloadPresentAt) > downloadPresentMinAge {
+		// The torrent can be newer than the snapshot. It is only missing if a
+		// fresh listing agrees.
+		if err := tb.loadDownloadPresent(ctx); err != nil {
+			return err
+		}
+		present, known = tb.downloadPresent[torrentID]
+	}
+	if !known || !present {
+		return customerror.HosterUnavailableError
+	}
+	return nil
 }
 
 func (tb *Torbox) GetAvailableSlots() (int, error) {
@@ -712,12 +915,22 @@ func (tb *Torbox) GetAvailableSlots() (int, error) {
 }
 
 func (tb *Torbox) GetProfile() (*types.Profile, error) {
-	if tb.Profile != nil {
+	if tb.Profile != nil && time.Since(tb.profileFetched) < profileCacheDuration {
 		return tb.Profile, nil
 	}
+	profile, err := tb.getClientProfile(tb.client)
+	if err != nil {
+		return nil, err
+	}
+	tb.Profile = profile
+	tb.profileFetched = time.Now()
+	return profile, nil
+}
+
+func (tb *Torbox) getClientProfile(client *request.Client) (*types.Profile, error) {
 	var data ProfileResponse
 
-	resp, err := tb.doGet("/api/user/me", map[string]string{"settings": "true"}, &data)
+	resp, err := tb.doGetWithClient(context.Background(), client, "/api/user/me", map[string]string{"settings": "true"}, &data)
 	if err != nil {
 		return nil, err
 	}
@@ -755,8 +968,6 @@ func (tb *Torbox) GetProfile() (*types.Profile, error) {
 		profile.Type = "free"
 	}
 
-	tb.Profile = profile
-
 	return profile, nil
 }
 
@@ -764,7 +975,16 @@ func (tb *Torbox) AccountManager() *account.Manager {
 	return tb.accountsManager
 }
 
-func (tb *Torbox) syncAccount(account *account.Account) error {
+func (tb *Torbox) syncAccount(acc *account.Account) error {
+	profile, err := tb.getClientProfile(acc.Client())
+	if err != nil {
+		return err
+	}
+	acc.Username = profile.Username
+	// A free account has no paid period to run out.
+	if profile.Type != "free" {
+		acc.Expiration = profile.Expiration
+	}
 	return nil
 }
 

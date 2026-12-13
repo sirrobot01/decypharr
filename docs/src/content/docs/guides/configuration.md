@@ -73,11 +73,14 @@ variables:
 
 ```json
 {
-  "max_active_downloads": 5
+  "max_active_downloads": 5,
+  "max_download_speed": "10MB"
 }
 ```
 
 `max_active_downloads` is the shared active-processing limit for torrent and NZB downloads. Additional imports remain queued until an active download completes.
+
+`max_download_speed` is a speed cap in bytes per second for all downloads. The cap applies to debrid and usenet, and to streams and imports. For example, `10MB` is 10 MB per second (80 Mbit/s). The cap also counts usenet reads that a player waits for, but these reads do not wait. Read-ahead waits for them. Leave it empty for no cap. A change applies without a restart.
 
 ## Debrid Providers
 
@@ -114,7 +117,7 @@ Array of Debrid services:
 | `api_key`                         | string | API key from provider dashboard                                                | **Required**                    |
 | `download_api_keys`               | array  | Additional keys for download rotation                                          | `[api_key]`                     |
 | `download_uncached`               | bool   | Download torrents not in provider cache                                        | `false`                         |
-| `rate_limit`                      | string | API rate limit (`200/minute`, `10/second`)                                     | `200/minute`                    |
+| `rate_limit`                      | string | API rate limit (`200/minute`, `10/second`)                                     | Set by the provider             |
 | `repair_rate_limit`               | string | Separate limit for repair operations                                           | Same as `rate_limit`            |
 | `download_rate_limit`             | string | Separate limit for downloads                                                   | Same as `rate_limit`            |
 | `proxy`                           | string | HTTP(S) proxy URL                                                              | `""`                            |
@@ -122,9 +125,9 @@ Array of Debrid services:
 | `minimum_free_slot`               | int    | Minimum free torrent slots to use this provider                                | `0`                             |
 | `limit`                           | int    | Max torrents allowed on this provider                                          | `0` (unlimited)                 |
 | `workers`                         | int    | Concurrent API workers                                                         | Auto (CPU * 50 / num_providers) |
-| `torrents_refresh_interval`       | string | How often to refresh torrent list                                              | `5m`                            |
-| `download_links_refresh_interval` | string | How often to refresh download links                                            | `10m`                           |
-| `auto_expire_links_after`         | string | Auto-remove links after duration                                               | `24h`                           |
+| `torrents_refresh_interval`       | string | How often to refresh torrent list                                              | Set by the provider             |
+| `download_links_refresh_interval` | string | How often to refresh download links                                            | `5m`                            |
+| `auto_expire_links_after`         | string | Auto-remove links after duration                                               | `3d`                            |
 | `user_agent`                      | string | Custom User-Agent header                                                       | Default                         |
 
 ## Usenet
@@ -144,7 +147,6 @@ Array of Debrid services:
         "priority": 1
       }
     ],
-    "max_connections": 15,
     "processing_max_connections": 15,
     "read_ahead": "16MB",
     "body_pipeline_depth": 2,
@@ -162,9 +164,8 @@ Array of Debrid services:
 | Field                         | Type   | Description                     | Default                      |
 |-------------------------------|--------|---------------------------------|------------------------------|
 | `providers`                   | array  | NNTP server configurations      | `[]`                         |
-| `max_connections`             | int    | Global streaming fetch-worker limit | `15`                      |
-| `processing_max_connections`  | int    | Max connections per file for parsing and NZB downloads | Same as `max_connections` |
-| `read_ahead`                  | string | Prefetch buffer size            | `16MB`                       |
+| `processing_max_connections`  | int    | Max connections per file for parsing and NZB downloads | `15` |
+| `read_ahead`                  | string | Largest read-ahead for WebDAV, NFS, SMB, and STRM streams. The DFS mount sets its own read-ahead. | `16MB` |
 | `body_pipeline_depth`         | int    | Ordered read-ahead `BODY` commands per connection (`1` disables pipelining, range 1-4) | `2` |
 | `stream_backup_wait`          | string | Wait before urgent playback may use a busy-tier backup provider; `0` disables spillover | `0` |
 | `processing_timeout`          | string | Max time for NZB processing     | `10m`                        |
@@ -539,12 +540,15 @@ All config options support environment variable overrides using double underscor
 PORT=8282
 LOG_LEVEL=debug
 
+# Downloads
+MAX_DOWNLOAD_SPEED=10MB
+
 # Debrid
 DEBRIDS__0__PROVIDER=realdebrid
 DEBRIDS__0__API_KEY=your_key
 
 # Usenet
-USENET__MAX_CONNECTIONS=20
+USENET__PROCESSING_MAX_CONNECTIONS=20
 USENET__BODY_PIPELINE_DEPTH=2
 USENET__STREAM_BACKUP_WAIT=250ms
 USENET__PROVIDERS__0__HOST=news.provider.com

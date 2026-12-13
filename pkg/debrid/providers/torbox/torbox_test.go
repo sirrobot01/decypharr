@@ -2,6 +2,7 @@ package torbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/debrid/account"
@@ -281,17 +283,44 @@ func TestFetchDownloadLinkResolvesCDNURL(t *testing.T) {
 	}
 }
 
-func TestFetchDownloadLinkFallsBackToRedirectURL(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "busy", http.StatusTooManyRequests)
-	}))
-	t.Cleanup(server.Close)
+func TestFetchDownloadLinkNeverCachesTheRedirectURL(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		check  func(error) bool
+	}{
+		{"rate limited", http.StatusTooManyRequests, ``, func(err error) bool {
+			_, ok := errors.AsType[*request.ThrottledError](err)
+			return ok
+		}},
+		{"gone", http.StatusNotFound, `{"success":false,"error":"ITEM_NOT_FOUND"}`, func(err error) bool {
+			return errors.Is(err, customerror.HosterUnavailableError)
+		}},
+		{"gone with success status", http.StatusOK, `{"success":false,"error":"ITEM_NOT_FOUND"}`, func(err error) bool {
+			return errors.Is(err, customerror.HosterUnavailableError)
+		}},
+		{"refusal keeps its reason", http.StatusForbidden, `{"success":false,"error":"BANDWIDTH_LIMIT","detail":"used 1.5 TiB"}`, func(err error) bool {
+			return strings.Contains(err.Error(), "used 1.5 TiB")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = fmt.Fprint(w, test.body)
+			}))
+			t.Cleanup(server.Close)
 
-	dl, err := testTorbox(server.URL).fetchDownloadLink(t.Context(), &account.Account{Token: "key"}, "7", &types.File{Id: "3", Name: "a.mkv"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(dl.DownloadLink, "/api/torrents/requestdl?") || !strings.Contains(dl.DownloadLink, "redirect=true") {
-		t.Fatalf("DownloadLink = %q, want the redirect URL", dl.DownloadLink)
+			dl, err := testTorbox(server.URL).fetchDownloadLink(t.Context(), &account.Account{Token: "key"}, "7", &types.File{Id: "3", Name: "a.mkv"})
+			if err == nil {
+				t.Fatalf("fetchDownloadLink() = %q, want an error", dl.DownloadLink)
+			}
+			if !test.check(err) {
+				t.Fatalf("fetchDownloadLink() error = %v", err)
+			}
+			if !dl.Empty() {
+				t.Fatalf("DownloadLink = %q, want none", dl.DownloadLink)
+			}
+		})
 	}
 }

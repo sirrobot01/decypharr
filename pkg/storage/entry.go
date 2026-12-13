@@ -111,6 +111,9 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 	var entries []*Entry
 
 	err := s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -128,6 +131,9 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 // ForEach iterates over entries
 func (s *Storage) ForEach(fn func(*Entry) error) error {
 	return s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -148,6 +154,9 @@ func (s *Storage) ForEachBatch(batchSize int, fn func([]*Entry) error) error {
 	// before the next Unmarshal, leaving the prior entry's slice untouched).
 	var pb EntryProto
 	err := s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		proto.Reset(&pb)
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -182,9 +191,14 @@ type EntryMetaInfo struct {
 }
 
 // ForEachMeta iterates over entry metadata without reading full entries from disk.
+// Like the other iterators, it skips keys that start with "__". These keys hold
+// internal records, such as the migration status.
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		return fn(&EntryMetaInfo{
 			InfoHash: key,
 			Name:     meta.Attribute(attributeName),
@@ -238,6 +252,68 @@ func (s *Storage) MigrateMetadata() (int, error) {
 	}
 
 	return migrated, nil
+}
+
+// BackfillAddedOn gives a stored time to entries that have none. Old imports
+// saved entries without AddedOn, and a mount then shows a different mtime for
+// them each time it rebuilds the node. Media servers read that as a modified
+// file and analyze it again. The entry and its files in the name index take
+// the first time the entry has: CreatedAt, then UpdatedAt.
+// Returns the number of entries changed.
+func (s *Storage) BackfillAddedOn() (int, error) {
+	var keys []string
+	_ = s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if !strings.HasPrefix(key, "__") && metadataInt64(meta, attributeAddedOn) <= 0 {
+			keys = append(keys, key)
+		}
+		return nil
+	})
+
+	changed := 0
+	for _, key := range keys {
+		entry, err := s.Get(key)
+		if err != nil || !entry.AddedOn.IsZero() {
+			continue
+		}
+		addedOn := entry.CreatedAt
+		if addedOn.IsZero() {
+			addedOn = entry.UpdatedAt
+		}
+		if addedOn.IsZero() {
+			continue
+		}
+		entry.AddedOn = addedOn
+		for _, f := range entry.Files {
+			if f.AddedOn.IsZero() {
+				f.AddedOn = addedOn
+			}
+		}
+		data, err := proto.Marshal(EntryToProto(entry))
+		if err != nil {
+			return changed, fmt.Errorf("encode entry %q: %w", key, err)
+		}
+		if err := s.entries.Put(key, data, entryPutOptions(entry)); err != nil {
+			return changed, fmt.Errorf("save entry %q: %w", key, err)
+		}
+
+		item, err := s.GetEntryItem(entry.GetFolder())
+		if err == nil {
+			for _, f := range item.Files {
+				if f.AddedOn.IsZero() {
+					f.AddedOn = addedOn
+				}
+			}
+			data, err := proto.Marshal(EntryItemToProto(item))
+			if err != nil {
+				return changed, fmt.Errorf("encode name index %q: %w", item.Name, err)
+			}
+			if err := s.entryItems.Put(item.Name, data, nil); err != nil {
+				return changed, fmt.Errorf("save name index %q: %w", item.Name, err)
+			}
+		}
+		changed++
+	}
+	return changed, nil
 }
 
 // Delete removes an entry.

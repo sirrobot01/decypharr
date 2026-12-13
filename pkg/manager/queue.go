@@ -119,11 +119,20 @@ func (q *Queue) GetTorrent(infohash string) (*storage.Entry, error) {
 	return q.storage.GetQueued(infohash)
 }
 
+// removeStagedNZB removes the NZB source of an entry that was not parsed.
+func removeStagedNZB(entry *storage.Entry) error {
+	if !entry.IsNZB() || entry.Magnet == "" {
+		return nil
+	}
+	if err := os.Remove(entry.Magnet); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove staged NZB %q: %w", entry.Magnet, err)
+	}
+	return nil
+}
+
 func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
-	if entry.IsNZB() && entry.Magnet != "" {
-		if err := os.Remove(entry.Magnet); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove staged NZB %q: %w", entry.Magnet, err)
-		}
+	if err := removeStagedNZB(entry); err != nil {
+		return err
 	}
 	downloadedPath := entry.DownloadPath()
 	if downloadedPath == "" {
@@ -189,7 +198,7 @@ func (q *Queue) DeleteStalled(pending func(infoHash string) bool) error {
 			return true
 		}
 		return false
-	}, nil)
+	}, removeStagedNZB)
 }
 
 func (q *Queue) Update(torrent *storage.Entry) error {
@@ -199,14 +208,18 @@ func (q *Queue) Update(torrent *storage.Entry) error {
 
 func (q *Queue) ListFilterFunc(category string, protocol config.Protocol, state storage.TorrentState, hashes []string) func(*storage.Entry) bool {
 	hashSet := make(map[string]struct{}, len(hashes))
-	if len(hashes) > 0 {
+	// qBittorrent uses "all" as a sentinel for "every torrent", so `hashes=all`
+	// must not be matched as a literal infohash -- doing so filters for a
+	// torrent whose hash is the string "all" and returns nothing.
+	allHashes := len(hashes) == 1 && strings.EqualFold(strings.TrimSpace(hashes[0]), "all")
+	if len(hashes) > 0 && !allHashes {
 		for _, h := range hashes {
 			hashSet[strings.ToLower(h)] = struct{}{}
 		}
 	}
 
 	var filterFunc func(*storage.Entry) bool
-	if category != "" || len(hashes) != 0 || state != "" || protocol != config.ProtocolAll {
+	if category != "" || (len(hashes) != 0 && !allHashes) || state != "" || protocol != config.ProtocolAll {
 		filterFunc = func(t *storage.Entry) bool {
 			if category != "" && t.Category != category {
 				return false

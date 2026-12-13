@@ -1,0 +1,26 @@
+[
+  {
+    "name": "small.mkv",
+    "internal_path": "small.mkv",
+    "size": 98304,
+    "file_type": "rar",
+    "stored": true,
+    "encrypted": false,
+    "sha256": "aecd15affacb304fc748f7d51af648bde5e429778b7a3a5e9a63680d1f6ef213",
+    "segments": [
+      "37e339f4f67afb27@golden 8121 0 8120 71",
+      "594aea7848a0ffa7@golden 8192 8121 16312 0",
+      "0461d06a512763c4@golden 8192 16313 24504 0",
+      "72c9ba96005bd9c5@golden 8192 24505 32696 0",
+      "c72560a11ffb44e2@golden 8192 32697 40888 0",
+      "f79a09311baa518f@golden 8192 40889 49080 0",
+      "ae091668caffc9f4@golden 8192 49081 57272 0",
+      "d36a6a77bb72434e@golden 8192 57273 65464 0",
+      "927f1c17e4591346@golden 8192 65465 73656 0",
+      "09c413b63d8d2ef2@golden 8192 73657 81848 0",
+      "ecb50a813d02ab8d@golden 8192 81849 90040 0",
+      "0818e7c4125e7d15@golden 8192 90041 98232 0",
+      "9a3596c66dadfd38@golden 71 98233 98303 0"
+    ]
+  }
+]

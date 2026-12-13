@@ -38,6 +38,11 @@ const (
 	// sessionMaxThrottleWait caps how long a Retry-After is honored.
 	sessionMaxThrottleWait = 30 * time.Second
 	sessionResumeBaseDelay = 500 * time.Millisecond
+	// sessionWindowMin is the first range a windowed read asks for. Each
+	// following window doubles up to sessionWindowMax while reads stay
+	// sequential, so one abandoned read costs at most one window.
+	sessionWindowMin = 8 << 20
+	sessionWindowMax = 64 << 20
 )
 
 // StreamReader is a resilient, seekable byte stream over one remote file.
@@ -60,6 +65,14 @@ type StreamReader interface {
 // only after its own cache has accepted an independent copy of the range.
 type CacheRangeAcknowledger interface {
 	AcknowledgeCachedRange(off, length int64)
+}
+
+// ReadAheadSetter is an optional capability of protocol sessions whose
+// source reads ahead on its own. A cache above the session that owns the
+// read-ahead reports its reader's position and bytes per second, and how far
+// to fetch, so the source does not keep a second read-ahead window.
+type ReadAheadSetter interface {
+	SetReadAhead(pos, end, rate int64)
 }
 
 type cachedRangeReleaser interface {
@@ -144,6 +157,14 @@ func (s *session) AcknowledgeCachedRange(off, length int64) {
 	s.mu.Unlock()
 	if releaser != nil {
 		releaser.ReleaseCachedRange(off, length)
+	}
+}
+
+// SetReadAhead forwards to transports that read ahead on their own. It does
+// not take s.mu, so a caller can use it while a Read is in progress.
+func (s *session) SetReadAhead(pos, end, rate int64) {
+	if setter, ok := s.t.(ReadAheadSetter); ok {
+		setter.SetReadAhead(pos, end, rate)
 	}
 }
 
@@ -405,11 +426,75 @@ type httpTransport struct {
 	base  int64
 	limit int64
 
+	// size is the file size. A nonzero window asks upstream for bounded
+	// ranges of that many bytes; see windowedBody.
+	size   int64
+	window int64
+
 	mu   sync.Mutex
 	last types.DownloadLink
 }
 
 func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, error) {
+	if t.window <= 0 || pos+t.window >= t.size {
+		return t.openRange(ctx, pos, 0)
+	}
+	end := pos + t.window
+	body, err := t.openRange(ctx, pos, end)
+	if err != nil {
+		return nil, err
+	}
+	return &windowedBody{ctx: ctx, t: t, body: body, pos: pos, end: end, window: t.window}, nil
+}
+
+// windowedBody reads a file through consecutive bounded ranges and hides the
+// boundaries from the session. Some providers bill the range a request asks
+// for, not the bytes it reads, so an open-ended range bills the rest of the file.
+type windowedBody struct {
+	ctx    context.Context
+	t      *httpTransport
+	body   io.ReadCloser
+	pos    int64
+	end    int64
+	window int64
+}
+
+func (b *windowedBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	b.pos += int64(n)
+	if err != io.EOF || b.pos != b.end || b.end >= b.t.size {
+		return n, err
+	}
+
+	b.window = min(b.window*2, sessionWindowMax)
+	end := b.pos + b.window
+	if end >= b.t.size {
+		end = 0 // the rest of the file fits, so ask for it plainly
+	}
+	body, err := b.t.openRange(b.ctx, b.pos, end)
+	if err != nil {
+		// The session recovers at its own offset. Bytes already read go first.
+		return n, err
+	}
+	b.body.Close()
+	b.body = body
+	if end == 0 {
+		b.end = b.t.size
+	} else {
+		b.end = end
+	}
+	if n == 0 {
+		return b.Read(p)
+	}
+	return n, nil
+}
+
+func (b *windowedBody) Close() error {
+	return b.body.Close()
+}
+
+// openRange asks for [pos, end) of the file, or for the rest of it when end is 0.
+func (t *httpTransport) openRange(ctx context.Context, pos, end int64) (io.ReadCloser, error) {
 	dl, err := t.getLink(ctx)
 	if err != nil {
 		return nil, err
@@ -425,9 +510,12 @@ func (t *httpTransport) open(ctx context.Context, pos int64) (io.ReadCloser, err
 	// A bounded slice also bounds the request end so the body EOFs at the
 	// slice boundary.
 	absStart := t.base + pos
-	if t.limit > 0 {
+	switch {
+	case end > 0:
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(absStart, 10)+"-"+strconv.FormatInt(t.base+end-1, 10))
+	case t.limit > 0:
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(absStart, 10)+"-"+strconv.FormatInt(t.base+t.limit-1, 10))
-	} else {
+	default:
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(absStart, 10)+"-")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
@@ -472,11 +560,16 @@ func (t *httpTransport) recover(ctx context.Context, err error, attempt int) err
 	case lerr.IsPermanent():
 		return err
 	case lerr.ShouldBackoff():
+		// A read cannot outlast a long lockout, so it fails now instead of
+		// hanging its caller.
+		if lerr.RetryAfter > sessionMaxThrottleWait {
+			return err
+		}
 		wait := lerr.RetryAfter
 		if wait <= 0 {
 			wait = sessionBackoff(attempt)
 		}
-		return sleepCtx(ctx, min(wait, sessionMaxThrottleWait))
+		return sleepCtx(ctx, wait)
 	case lerr.ShouldRefetch(), lerr.ShouldDisableAccount():
 		t.mu.Lock()
 		bad := t.last
@@ -502,6 +595,16 @@ type usenetTransport struct {
 	onArticleNotFound func()
 	irrecoverable     atomic.Bool
 	notifyOnce        sync.Once
+
+	// aheadPos, aheadEnd and aheadRate hold the last SetReadAhead. Each body
+	// read passes them to the reader. aheadEnd 0 = not set.
+	aheadPos, aheadEnd, aheadRate atomic.Int64
+}
+
+func (t *usenetTransport) SetReadAhead(pos, end, rate int64) {
+	t.aheadPos.Store(pos)
+	t.aheadRate.Store(rate)
+	t.aheadEnd.Store(end)
 }
 
 // DirectReader is a protocol-native random-access reader. The opener selects
@@ -521,6 +624,7 @@ const (
 )
 
 type usenetBody struct {
+	t       *usenetTransport
 	h       DirectReader
 	ctx     context.Context
 	pos     int64
@@ -534,6 +638,11 @@ func (b *usenetBody) Read(p []byte) (int, error) {
 	}
 	if int64(len(p)) > b.size-b.pos {
 		p = p[:b.size-b.pos]
+	}
+	if end := b.t.aheadEnd.Load(); end > 0 {
+		if setter, ok := b.h.(ReadAheadSetter); ok {
+			setter.SetReadAhead(b.t.aheadPos.Load(), end, b.t.aheadRate.Load())
+		}
 	}
 	n, err := b.h.ReadAtContext(b.ctx, p, b.pos)
 	b.pos += int64(n)
@@ -580,6 +689,7 @@ func (t *usenetTransport) open(ctx context.Context, pos int64) (io.ReadCloser, e
 		return nil, fmt.Errorf("usenet stream prime at offset %d read %d bytes, want %d: %w", pos, n, len(probe), io.ErrUnexpectedEOF)
 	}
 	return &usenetBody{
+		t:    t,
 		h:    h,
 		ctx:  ctx,
 		pos:  pos,
@@ -736,6 +846,10 @@ func (m *Manager) openSession(ctx context.Context, entry *storage.Entry, filenam
 		if br := file.ByteRange; br != nil {
 			ht.base = br[0]
 			ht.limit = file.Size
+		}
+		if client := m.ProviderClient(entry.ActiveProvider); client != nil && client.Config().Provider == "torbox" {
+			ht.size = file.Size
+			ht.window = sessionWindowMin
 		}
 		t = ht
 	}

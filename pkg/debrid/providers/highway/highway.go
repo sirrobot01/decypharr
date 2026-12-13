@@ -81,11 +81,14 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Highway, e
 		downloadRL = mainRL
 	}
 
+	accounts := account.NewManager(dc, downloadRL, _log)
+
 	opts := []request.ClientOption{
 		request.WithHeaders(headers),
 		request.WithRateLimiter(mainRL),
+		request.WithThrottle(accounts.Throttle(dc.APIKey)),
 		request.WithMaxRetries(cfg.Retries),
-		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway),
+		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable),
 		request.WithLogger(_log),
 	}
 	if dc.Proxy != "" {
@@ -100,7 +103,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Highway, e
 	return &Highway{
 		Host:                  defaultHost,
 		APIKey:                dc.APIKey,
-		accountsManager:       account.NewManager(dc, downloadRL, _log),
+		accountsManager:       accounts,
 		autoExpiresLinksAfter: autoExpiresLinksAfter,
 		client:                request.New(opts...),
 		logger:                _log,
@@ -408,7 +411,7 @@ func (hw *Highway) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 		}
 		return torrent, nil
 	default:
-		return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+		return torrent, fmt.Errorf("torrent %s: %w", torrent.Name, customerror.TorrentFailedError)
 	}
 }
 

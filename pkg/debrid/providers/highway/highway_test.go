@@ -211,6 +211,16 @@ func TestCheckStatusNotCached(t *testing.T) {
 	}
 }
 
+func TestCheckStatusFailed(t *testing.T) {
+	hw := testHighway(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, `{"id":"11","service":"torrent","name":"Film A","state":"error","progress":0,"size":9,"hash":"`+testHash+`","files":[]}`)
+	})
+	_, err := hw.CheckStatus(&types.Torrent{Id: "11"})
+	if !errors.Is(err, customerror.TorrentFailedError) {
+		t.Fatalf("CheckStatus() error = %v, want TorrentFailedError", err)
+	}
+}
+
 func TestGetTorrentsPagesAndSkipsQueued(t *testing.T) {
 	var offsets []string
 	hw := testHighway(t, func(w http.ResponseWriter, r *http.Request) {

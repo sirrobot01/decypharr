@@ -13,7 +13,6 @@ import (
 	"github.com/sirrobot01/decypharr/internal/testutil/nntpd"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
-	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 )
 
 func TestProbeContentAvailabilityReportsAllMissingContent(t *testing.T) {
@@ -131,8 +130,8 @@ func TestArchiveAndIgnoredFileTypeDetection(t *testing.T) {
 			t.Errorf("%q detected as %q, want zip", name, got)
 		}
 	}
-	if getZIPVolumeOrder("archive.z99") >= getZIPVolumeOrder("archive.z100") ||
-		getZIPVolumeOrder("archive.z100") >= getZIPVolumeOrder("archive.zip") {
+	if volumeOrder("archive.z99") >= volumeOrder("archive.z100") ||
+		volumeOrder("archive.z100") >= volumeOrder("archive.zip") {
 		t.Fatal("split ZIP volume ordering is not numeric with .zip last")
 	}
 }
@@ -229,21 +228,6 @@ func TestProcessMediaRebasesLogicalOffsets(t *testing.T) {
 	}
 }
 
-func TestArchiveSlicersRejectPartiallyCoveredRanges(t *testing.T) {
-	base := []storage.NZBSegment{{Number: 1, MessageID: "article@example", Bytes: 10}}
-	if _, err := sliceSegmentsForRangeSimple(base, 8, 4); err == nil {
-		t.Fatal("simple archive slicer accepted a truncated range")
-	}
-	volumeInfos := []storage.ArchiveVolumeInfo{{Size: 10, SegmentStart: 0, SegmentEnd: 1}}
-	if _, err := sliceSegmentsForRange(base, volumeInfos, 8, 4); err == nil {
-		t.Fatal("7z archive slicer accepted a truncated range")
-	}
-	part := &types.RARVolumePart{PartNumber: 0, DataOffset: 8, UnpackedSize: 4}
-	if _, err := (&RARParser{logger: zerolog.Nop()}).buildSegmentsForVolumePart(part, base, map[int]int64{0: 0}); err == nil {
-		t.Fatal("RAR volume slicer accepted a truncated range")
-	}
-}
-
 func TestArchiveBuildersRejectIncompleteVolume(t *testing.T) {
 	group := &FileGroup{
 		BaseName: "archive", metadata: &fileAnalysisResult{fileSize: 8, lastFileSize: 8, segmentSize: 4},
@@ -252,11 +236,8 @@ func TestArchiveBuildersRejectIncompleteVolume(t *testing.T) {
 			{Filename: "archive.r00", Segments: []manifest.Segment{{Number: 1, MessageID: "c", Bytes: 5}, {Number: 3, MessageID: "d", Bytes: 5}}},
 		},
 	}
-	if _, err := buildArchiveVolumeDescriptors(group); err == nil {
+	if _, err := (&NZBParser{}).processArchive(t.Context(), group, ""); err == nil {
 		t.Fatal("expected incomplete archive volume error")
-	}
-	if _, _, _, err := buildBaseSegments(group); err == nil {
-		t.Fatal("expected incomplete base segment error")
 	}
 }
 

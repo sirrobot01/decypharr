@@ -29,8 +29,13 @@ type SegmentFetcher struct {
 	// Background prefetch
 	scheduler      *FetchScheduler
 	ownedScheduler bool
+	queue          *prefetchQueue
 	prefetchQueued []atomic.Uint64 // one deduplication bit per segment
 	prefetchGen    atomic.Uint64
+	// prefetchCtx ends when StopPrefetch cancels the read-ahead in flight.
+	prefetchMu     sync.Mutex
+	prefetchCtx    context.Context
+	prefetchCancel context.CancelFunc
 	taskMu         sync.Mutex
 	taskWg         sync.WaitGroup
 	closing        bool
@@ -89,8 +94,106 @@ func NewSegmentFetcher(
 		sf.scheduler = NewFetchScheduler(workers)
 		sf.ownedScheduler = true
 	}
+	sf.queue = sf.scheduler.newQueue(sf.lead)
+	sf.prefetchCtx, sf.prefetchCancel = context.WithCancel(ctx)
 
 	return sf
+}
+
+// Missing-article limits. A gap inside them is served as zeros, and a player
+// shows a short glitch and continues. Past them the file is broken, and the
+// read fails so that the release is grabbed again.
+const (
+	// maxHoleRun is the most missing segments in a row.
+	maxHoleRun = 4
+	// maxHoles is the most missing segments in one file.
+	maxHoles = 64
+	// maxHolePercent is the most of the file's bytes that may be missing.
+	maxHolePercent = 2
+	// holeEdgeBytes at the head and the tail are never filled. Containers
+	// keep their headers and indexes there, and a media scanner must get a
+	// clean error, not zeros.
+	holeEdgeBytes = 8 << 20
+)
+
+// fillHole serves a segment that no provider has as zeros, if the gap stays
+// inside the missing-article limits. It reports whether it filled the
+// segment. Streams carry only plain files and stored archives, so the zeros
+// reach the player as they are; an encrypted stream loses one more cipher
+// block.
+func (sf *SegmentFetcher) fillHole(segIdx int, err error) bool {
+	if !nntp.IsArticleNotFoundError(err) {
+		return false
+	}
+	sc := sf.cache
+	off, size, total := sc.SegmentOffset(segIdx), sc.SegmentDataSize(segIdx), sc.TotalSize()
+	if off < holeEdgeBytes || off+size > total-holeEdgeBytes {
+		return false
+	}
+
+	sc.holeMu.Lock()
+	run := 1
+	for i := segIdx - 1; sc.holes[i]; i-- {
+		run++
+	}
+	for i := segIdx + 1; sc.holes[i]; i++ {
+		run++
+	}
+	fits := !sc.holes[segIdx] && run <= maxHoleRun && len(sc.holes) < maxHoles &&
+		(sc.holeBytes+size)*100 <= total*maxHolePercent
+	if fits {
+		if sc.holes == nil {
+			sc.holes = make(map[int]bool)
+		}
+		sc.holes[segIdx] = true
+		sc.holeBytes += size
+	}
+	holes := len(sc.holes)
+	sc.holeMu.Unlock()
+	if !fits {
+		return false
+	}
+
+	writer := sc.StreamWriter(segIdx)
+	if writer == nil {
+		return false
+	}
+	// The writer takes a decoded article and skips its yEnc data start.
+	if _, werr := writer.Write(make([]byte, sc.segments[segIdx].SegmentDataStart+size)); werr != nil {
+		writer.Discard()
+		return false
+	}
+	writer.Finalize()
+	sf.stats.FilledHoles.Add(1)
+	sf.logger.Warn().Err(err).
+		Int("segment", segIdx).
+		Int64("offset", off).
+		Int("holes", holes).
+		Msg("Article missing on all providers; serving zeros")
+	return true
+}
+
+// defaultConsumeRate stands in for the consume rate of a reader that has not
+// read for a full measurement period yet: about a 1080p stream.
+const defaultConsumeRate = 2 << 20
+
+// lead reports how long the player takes to reach segIdx. It uses the
+// position and rate that a cache above reports, and else the slowest
+// consumer and its consume rate. The scheduler calls it under its lock, so it
+// must stay lock-free.
+func (sf *SegmentFetcher) lead(segIdx int) time.Duration {
+	pos, rate := sf.cache.playPos.Load(), sf.cache.playRate.Load()
+	if pos <= 0 {
+		pos = sf.cache.consumedFloor.Load()
+	}
+	if rate <= 0 {
+		rate = sf.cache.consumeRate.Load()
+	}
+	if rate <= 0 {
+		rate = defaultConsumeRate
+	}
+	ahead := max(sf.cache.SegmentOffset(segIdx)-pos, 0)
+	return time.Duration(float64(ahead) / float64(rate) * float64(time.Second))
 }
 
 // Fetch schedules a foreground download and waits for it. Provider concurrency
@@ -114,7 +217,7 @@ func (sf *SegmentFetcher) schedule(ctx context.Context, priority fetchPriority, 
 		done <- run()
 		return done
 	}
-	if !sf.submit(ctx, priority, func() { done <- run() }, func() { done <- ErrCacheClosed }) {
+	if !sf.submit(priority, 0, func() { done <- run() }, func() { done <- ErrCacheClosed }) {
 		if err := ctx.Err(); err != nil {
 			done <- err
 		} else if err := sf.ctx.Err(); err != nil {
@@ -140,7 +243,9 @@ func (sf *SegmentFetcher) waitScheduled(ctx context.Context, done <-chan error) 
 	}
 }
 
-func (sf *SegmentFetcher) submit(ctx context.Context, priority fetchPriority, run, drop func()) bool {
+// submit hands work to the scheduler. seg orders read-ahead within this
+// reader's queue; demand and probe work ignore it.
+func (sf *SegmentFetcher) submit(priority fetchPriority, seg int, run, drop func()) bool {
 	sf.taskMu.Lock()
 	if sf.closing {
 		sf.taskMu.Unlock()
@@ -149,19 +254,29 @@ func (sf *SegmentFetcher) submit(ctx context.Context, priority fetchPriority, ru
 	sf.taskWg.Add(1)
 	sf.taskMu.Unlock()
 
-	if sf.scheduler.submit(ctx, priority, func() {
-		defer sf.taskWg.Done()
-		run()
-	}, func() {
-		defer sf.taskWg.Done()
-		if drop != nil {
-			drop()
-		}
-	}) {
-		return true
+	task := scheduledFetch{
+		run: func() {
+			defer sf.taskWg.Done()
+			run()
+		},
+		drop: func() {
+			defer sf.taskWg.Done()
+			if drop != nil {
+				drop()
+			}
+		},
+		seg: seg,
 	}
-	sf.taskWg.Done()
-	return false
+	var ok bool
+	if priority == priorityPrefetch {
+		ok = sf.scheduler.submitPrefetch(sf.queue, task)
+	} else {
+		ok = sf.scheduler.submitDemand(task)
+	}
+	if !ok {
+		sf.taskWg.Done()
+	}
+	return ok
 }
 
 // fetchDirect performs one deduplicated fetch inside a scheduler worker.
@@ -265,17 +380,15 @@ func (sf *SegmentFetcher) doFetchAttempt(ctx context.Context, segIdx int, worklo
 	}
 
 	messageID := seg.MessageID
-	timeout := sf.config.DownloadTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
 
-	downloadCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	// There is no total deadline: on a slow provider one article can take
+	// longer than any fixed budget, and the wait for a connection is not
+	// transfer time. The connection closes a body read that stops making
+	// progress (nntp StreamBodyTimeout).
 
 	// ExecuteWithFailover already retries across configured providers.
-	err := sf.client.ExecuteWithFailover(downloadCtx, workload, func(conn *nntp.Connection) error {
-		stopCancel := context.AfterFunc(downloadCtx, func() {
+	err := sf.client.ExecuteWithFailover(ctx, workload, func(conn *nntp.Connection) error {
+		stopCancel := context.AfterFunc(ctx, func() {
 			_ = conn.Close()
 		})
 		defer stopCancel()
@@ -298,12 +411,12 @@ func (sf *SegmentFetcher) doFetchAttempt(ctx context.Context, segIdx int, worklo
 		}
 		if err != nil {
 			writer.Discard()
-			if ctxErr := downloadCtx.Err(); ctxErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			return err
 		}
-		if ctxErr := downloadCtx.Err(); ctxErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			writer.Discard()
 			return ctxErr
 		}
@@ -329,6 +442,9 @@ func (sf *SegmentFetcher) doFetchAttempt(ctx context.Context, segIdx int, worklo
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			sf.cache.ReleaseFetching(segIdx)
 			return err
+		}
+		if sf.fillHole(segIdx, err) {
+			return nil
 		}
 		sf.cache.MarkFailed(segIdx, err)
 		return err
@@ -366,12 +482,12 @@ func (sf *SegmentFetcher) clearPrefetchQueued(segIdx int) {
 
 // QueuePrefetch submits speculative work without creating a per-file worker.
 func (sf *SegmentFetcher) QueuePrefetch(segIdx int) {
-	sf.queueSpeculative(segIdx, priorityPrefetch)
+	sf.queueSpeculativeBatch(segIdx, segIdx, priorityPrefetch)
 }
 
 func (sf *SegmentFetcher) QueueProbe(segIdx int) {
 	if sf.scheduler.workers > 1 {
-		sf.queueSpeculative(segIdx, priorityProbe)
+		sf.queueSpeculativeBatch(segIdx, segIdx, priorityProbe)
 	}
 }
 
@@ -386,7 +502,7 @@ func (sf *SegmentFetcher) queueSpeculativeRange(startSeg, endSeg int, priority f
 	segmentCount := endSeg - startSeg + 1
 	singleCount := sf.streamBodyPipelineSingleCount(segmentCount, priority)
 	for segIdx := startSeg; segIdx < startSeg+singleCount; segIdx++ {
-		sf.queueSpeculative(segIdx, priority)
+		sf.queueSpeculativeBatch(segIdx, segIdx, priority)
 	}
 	depth := sf.config.BodyPipelineDepth
 	for start := startSeg + singleCount; start <= endSeg; start += depth {
@@ -414,49 +530,6 @@ func (sf *SegmentFetcher) streamBodyPipelineSingleCount(segmentCount int, priori
 	return segmentCount
 }
 
-func (sf *SegmentFetcher) queueSpeculative(segIdx int, priority fetchPriority) {
-	state := sf.cache.GetState(segIdx)
-	if state == StateOnDisk || state == StateFetching || !sf.markPrefetchQueued(segIdx) {
-		return
-	}
-	gen := sf.prefetchGen.Load()
-	if !sf.submit(sf.ctx, priority, func() {
-		if gen != sf.prefetchGen.Load() {
-			return
-		}
-		defer func() {
-			if gen == sf.prefetchGen.Load() {
-				sf.clearPrefetchQueued(segIdx)
-			}
-		}()
-		sf.prefetchOne(segIdx)
-	}, func() {
-		if gen == sf.prefetchGen.Load() {
-			sf.clearPrefetchQueued(segIdx)
-		}
-	}) {
-		sf.clearPrefetchQueued(segIdx)
-		sf.stats.PrefetchMisses.Add(1)
-	}
-}
-
-func (sf *SegmentFetcher) prefetchOne(segIdx int) {
-	if sf.cache.GetState(segIdx) == StateOnDisk {
-		sf.stats.PrefetchHits.Add(1)
-		return
-	}
-	timeout := sf.config.DownloadTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	fetchCtx, cancel := context.WithTimeout(sf.ctx, timeout)
-	err := sf.fetchWithRetryDirect(fetchCtx, segIdx, nntp.WorkloadStreamPrefetch)
-	cancel()
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		sf.logger.Debug().Err(err).Int("segment", segIdx).Msg("prefetch failed")
-	}
-}
-
 func (sf *SegmentFetcher) queueSpeculativeBatch(startSeg, endSeg int, priority fetchPriority) {
 	var batchStorage [appconfig.MaxBodyPipelineDepth]int
 	batchLen := 0
@@ -473,7 +546,10 @@ func (sf *SegmentFetcher) queueSpeculativeBatch(startSeg, endSeg int, priority f
 	}
 	batch := batchStorage[:batchLen]
 	gen := sf.prefetchGen.Load()
-	if !sf.submit(sf.ctx, priority, func() {
+	sf.prefetchMu.Lock()
+	ctx := sf.prefetchCtx
+	sf.prefetchMu.Unlock()
+	if !sf.submit(priority, batch[0], func() {
 		if gen != sf.prefetchGen.Load() {
 			return
 		}
@@ -484,7 +560,7 @@ func (sf *SegmentFetcher) queueSpeculativeBatch(startSeg, endSeg int, priority f
 				}
 			}
 		}()
-		sf.prefetchBatch(batch)
+		sf.prefetchBatch(ctx, batch)
 	}, func() {
 		if gen == sf.prefetchGen.Load() {
 			for _, segIdx := range batch {
@@ -522,6 +598,9 @@ func (sf *SegmentFetcher) claimPrefetch(segIdx int) (prefetchClaim, bool) {
 }
 
 func (sf *SegmentFetcher) finishPrefetchClaim(claim prefetchClaim, err error) {
+	if err != nil && sf.fillHole(claim.segIdx, err) {
+		err = nil
+	}
 	if err == nil {
 		sf.stats.Downloads.Add(1)
 	} else {
@@ -654,6 +733,11 @@ func (sf *SegmentFetcher) fetchPrefetchBatch(ctx context.Context, segIndices []i
 		if writeErr == nil && n == 0 {
 			writeErr = &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "article produced no data after decoding"}
 		}
+		// A cancelled batch closes its connection; the segment was not
+		// fetched, it did not fail.
+		if writeErr != nil && ctx.Err() != nil {
+			writeErr = ctx.Err()
+		}
 		if writeErr != nil {
 			writer.Discard()
 			if firstErr == nil {
@@ -667,23 +751,11 @@ func (sf *SegmentFetcher) fetchPrefetchBatch(ctx context.Context, segIndices []i
 	return firstErr
 }
 
-func (sf *SegmentFetcher) prefetchBatch(segIndices []int) {
-	timeout := sf.config.DownloadTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	// Preserve the existing per-article timeout budget now that one task may
-	// stream multiple ordered bodies.
-	const maxDuration = time.Duration(1<<63 - 1)
-	if count := time.Duration(len(segIndices)); count > 1 {
-		if timeout > maxDuration/count {
-			timeout = maxDuration
-		} else {
-			timeout *= count
-		}
-	}
-	fetchCtx, cancel := context.WithTimeout(sf.ctx, timeout)
-
+// prefetchBatch fetches read-ahead segments on one connection. It claims the
+// segments only after it holds a connection, so a read that reaches a segment
+// still waiting here fetches it as demand. Like doFetchAttempt it has no total
+// deadline; a stalled body read fails on its own.
+func (sf *SegmentFetcher) prefetchBatch(ctx context.Context, segIndices []int) {
 	maxAttempts := sf.config.MaxRetries
 	if maxAttempts < 1 {
 		maxAttempts = 3
@@ -693,23 +765,22 @@ retryLoop:
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-fetchCtx.Done():
-				err = fetchCtx.Err()
+			case <-ctx.Done():
+				err = ctx.Err()
 				break retryLoop
 			case <-time.After(sf.retryBackoff(attempt)):
 			}
 		}
-		if err = sf.fetchPrefetchBatch(fetchCtx, segIndices); err == nil {
+		if err = sf.fetchPrefetchBatch(ctx, segIndices); err == nil {
 			break
 		}
-		if nntp.IsArticleNotFoundError(err) || nntp.IsYencDecodeError(err) || fetchCtx.Err() != nil {
+		if nntp.IsArticleNotFoundError(err) || nntp.IsYencDecodeError(err) || ctx.Err() != nil {
 			break
 		}
 		if nntp.IsAllProvidersFailed(err) && attempt >= 1 {
 			break
 		}
 	}
-	cancel()
 
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		sf.logger.Debug().Err(err).
@@ -757,8 +828,20 @@ func (sf *SegmentFetcher) PrepareSegments(ctx context.Context, startSeg, endSeg 
 	}
 }
 
-// CancelPendingPrefetch invalidates queued work in O(bitmap words). Tasks
-// already running finish and remain reusable; stale queued tasks become no-ops.
+// StopPrefetch drops the queued read-ahead and aborts the batches in flight.
+// It is for a reader that nobody reads any more: on a slow link a batch in
+// flight holds its connection for many seconds on data no one will read.
+func (sf *SegmentFetcher) StopPrefetch() {
+	sf.CancelPendingPrefetch()
+	sf.prefetchMu.Lock()
+	sf.prefetchCancel()
+	sf.prefetchCtx, sf.prefetchCancel = context.WithCancel(sf.ctx)
+	sf.prefetchMu.Unlock()
+}
+
+// CancelPendingPrefetch drops this reader's queued read-ahead. Tasks already
+// running finish and remain reusable; a task taken just before the cancel
+// sees the new generation and does nothing.
 func (sf *SegmentFetcher) CancelPendingPrefetch() {
 	sf.prefetchGen.Add(1)
 	var cancelled int64
@@ -768,6 +851,7 @@ func (sf *SegmentFetcher) CancelPendingPrefetch() {
 	if cancelled > 0 {
 		sf.stats.PrefetchCancelled.Add(cancelled)
 	}
+	sf.scheduler.clearQueue(sf.queue)
 }
 
 func (sf *SegmentFetcher) pendingPrefetch() int {
@@ -843,6 +927,7 @@ func (sf *SegmentFetcher) Close() {
 	sf.closing = true
 	sf.taskMu.Unlock()
 	sf.cancel()
+	sf.scheduler.removeQueue(sf.queue)
 	if sf.ownedScheduler {
 		sf.scheduler.Close()
 	}

@@ -46,10 +46,10 @@ class ConfigManager {
         this.refs.configForm.addEventListener('submit', (e) => this.saveConfiguration(e));
 
         // Add buttons
-        this.refs.addDebridBtn.addEventListener('click', () => this.addDebridConfig());
-        this.refs.addArrBtn.addEventListener('click', () => this.addArrConfig());
+        this.refs.addDebridBtn.addEventListener('click', () => this.addDebridConfig({}, true));
+        this.refs.addArrBtn.addEventListener('click', () => this.addArrConfig({}, true));
         this.refs.addVirtualFolderBtn.addEventListener('click', () => this.addVirtualFolder());
-        this.refs.addUsenetProviderBtn.addEventListener('click', () => this.addUsenetProvider());
+        this.refs.addUsenetProviderBtn.addEventListener('click', () => this.addUsenetProvider({}, true));
 
 		this.refs.virtualFoldersContainer.addEventListener('input', (event) => this.handleVirtualFolderInput(event));
 		this.refs.virtualFoldersContainer.addEventListener('change', (event) => this.handleVirtualFolderInput(event));
@@ -277,7 +277,7 @@ class ConfigManager {
     populateGeneralSettings(config) {
         const fields = [
             'log_level', 'url_base', 'bind_address', 'port',
-            'min_file_size', 'max_file_size', 'folder_naming',
+            'min_file_size', 'max_file_size', 'max_download_speed', 'folder_naming',
             'refresh_dirs', 'disable_webdav', 'app_url'
         ];
 
@@ -526,12 +526,14 @@ class ConfigManager {
         });
     }
 
-    addDebridConfig(data = {}) {
+    // A card the user adds goes on top, so it is in view. Save sorts the
+    // cards by index, so the config keeps it at the end.
+    addDebridConfig(data = {}, isNew = false) {
         const debridHtml = this.getDebridTemplate(this.debridCount, data);
-        this.refs.debridConfigs.insertAdjacentHTML('beforeend', debridHtml);
+        this.refs.debridConfigs.insertAdjacentHTML(isNew ? 'afterbegin' : 'beforeend', debridHtml);
 
         // Initialize WebDAV toggle for this debrid
-        const newDebrid = this.refs.debridConfigs.lastElementChild;
+        const newDebrid = this.refs.debridConfigs.querySelector(`.debrid-config[data-index="${this.debridCount}"]`);
 
         // Add event listener to name input for real-time updates
         const nameInput = newDebrid.querySelector(`[name="debrid[${this.debridCount}].name"]`);
@@ -572,6 +574,10 @@ class ConfigManager {
                     });
                 }
             });
+        }
+
+        if (isNew) {
+            newDebrid.querySelector('input, select')?.focus();
         }
 
         this.debridCount++;
@@ -1095,7 +1101,7 @@ class ConfigManager {
     getDebridOptions() {
         // Collect all debrid names from the form
         const debridNames = [];
-        const debridConfigs = document.querySelectorAll('.debrid-config');
+        const debridConfigs = [...document.querySelectorAll('.debrid-config')].sort((a, b) => a.dataset.index - b.dataset.index);
 
         debridConfigs.forEach((config) => {
             const index = config.getAttribute('data-index');
@@ -1133,9 +1139,12 @@ class ConfigManager {
         });
     }
 
-    addArrConfig(data = {}) {
+    addArrConfig(data = {}, isNew = false) {
         const arrHtml = this.getArrTemplate(this.arrCount, data);
-        this.refs.arrConfigs.insertAdjacentHTML('beforeend', arrHtml);
+        this.refs.arrConfigs.insertAdjacentHTML(isNew ? 'afterbegin' : 'beforeend', arrHtml);
+        if (isNew) {
+            this.refs.arrConfigs.querySelector(`.arr-config[data-index="${this.arrCount}"]`)?.querySelector('input, select')?.focus();
+        }
 
         // Populate data if provided
         if (Object.keys(data).length > 0) {
@@ -1413,6 +1422,7 @@ class ConfigManager {
                 .split(',').map(ext => ext.trim()).filter(Boolean),
             min_file_size: document.querySelector('[name="min_file_size"]').value,
             max_file_size: document.querySelector('[name="max_file_size"]').value,
+            max_download_speed: document.querySelector('[name="max_download_speed"]').value.trim(),
             remove_stalled_after: document.querySelector('[name="remove_stalled_after"]').value || "10m",
             nzb_user_agent: document.querySelector('[name="nzb_user_agent"]').value,
             download_folder: document.querySelector('[name="download_folder"]').value,
@@ -1482,7 +1492,7 @@ class ConfigManager {
     collectUsenetConfig() {
         const providers = [];
 
-        this.refs.usenetProviders.querySelectorAll('.usenet-provider').forEach((providerCard) => {
+        [...this.refs.usenetProviders.querySelectorAll('.usenet-provider')].sort((a, b) => a.dataset.index - b.dataset.index).forEach((providerCard) => {
             const index = providerCard.getAttribute('data-index');
             const getField = (field) => providerCard.querySelector(`[name="usenet.providers[${index}].${field}"]`);
 
@@ -1522,10 +1532,7 @@ class ConfigManager {
 
         return {
             providers: providers,
-            max_connections: parseInt(document.querySelector('[name="usenet.max_connections"]')?.value) || 15,
-            processing_max_connections: parseInt(document.querySelector('[name="usenet.processing_max_connections"]')?.value)
-                || parseInt(document.querySelector('[name="usenet.max_connections"]')?.value)
-                || 15,
+            processing_max_connections: parseInt(document.querySelector('[name="usenet.processing_max_connections"]')?.value) || 15,
             read_ahead: document.querySelector('[name="usenet.read_ahead"]').value || "16MB",
             body_pipeline_depth: Math.min(4, Math.max(1,
                 parseInt(document.querySelector('[name="usenet.body_pipeline_depth"]')?.value, 10) || 2)),
@@ -1541,7 +1548,7 @@ class ConfigManager {
     collectDebridConfigs() {
         const debrids = [];
 
-        this.refs.debridConfigs.querySelectorAll('.debrid-config').forEach((debridCard) => {
+        [...this.refs.debridConfigs.querySelectorAll('.debrid-config')].sort((a, b) => a.dataset.index - b.dataset.index).forEach((debridCard) => {
             const index = debridCard.getAttribute('data-index');
             const getField = (field) => debridCard.querySelector(`[name="debrid[${index}].${field}"]`);
 
@@ -1606,7 +1613,7 @@ class ConfigManager {
     collectArrConfigs() {
         const arrs = [];
 
-        this.refs.arrConfigs.querySelectorAll('.arr-config').forEach((arrCard) => {
+        [...this.refs.arrConfigs.querySelectorAll('.arr-config')].sort((a, b) => a.dataset.index - b.dataset.index).forEach((arrCard) => {
             const index = arrCard.getAttribute('data-index');
             const getField = (field) => arrCard.querySelector(`[name="arr[${index}].${field}"]`);
 
@@ -2161,7 +2168,7 @@ class ConfigManager {
                     <div class="hidden rounded-box bg-base-200 p-4 text-sm" data-vf-preview-result role="status" aria-live="polite"></div>
                 </div>
             </article>`;
-        this.refs.virtualFoldersContainer.insertAdjacentHTML('beforeend', folderHtml);
+        this.refs.virtualFoldersContainer.insertAdjacentHTML(isNewFolder ? 'afterbegin' : 'beforeend', folderHtml);
         const folder = this.refs.virtualFoldersContainer.querySelector(`[data-virtual-folder="${id}"]`);
         if (shouldFocus) {
             folder?.querySelector('[data-vf-name]')?.focus();
@@ -2296,6 +2303,7 @@ class ConfigManager {
 
     collectVirtualFolders() {
         return Array.from(this.refs.virtualFoldersContainer.querySelectorAll('[data-virtual-folder]'))
+            .sort((a, b) => a.dataset.virtualFolder - b.dataset.virtualFolder)
             .map(folder => this.collectVirtualFolder(folder));
     }
 
@@ -2376,7 +2384,6 @@ class ConfigManager {
 
         // Populate stream settings
         const streamFields = {
-            'max_connections': usenet.max_connections,
             'processing_max_connections': usenet.processing_max_connections,
             'read_ahead': usenet.read_ahead,
             'body_pipeline_depth': usenet.body_pipeline_depth ?? 2,
@@ -2400,9 +2407,17 @@ class ConfigManager {
         });
     }
 
-    addUsenetProvider(data = {}) {
+    addUsenetProvider(data = {}, isNew = false) {
+        if (isNew) {
+            // A new provider comes after the existing ones.
+            const priorities = [...this.refs.usenetProviders.querySelectorAll('[name$=".priority"]')].map(input => parseInt(input.value) || 0);
+            data = {priority: priorities.length ? Math.max(...priorities) + 1 : 1, ...data};
+        }
         const providerHtml = this.getUsenetProviderTemplate(this.usenetProviderCount, data);
-        this.refs.usenetProviders.insertAdjacentHTML('beforeend', providerHtml);
+        this.refs.usenetProviders.insertAdjacentHTML(isNew ? 'afterbegin' : 'beforeend', providerHtml);
+        if (isNew) {
+            this.refs.usenetProviders.querySelector(`.usenet-provider[data-index="${this.usenetProviderCount}"]`)?.querySelector('input')?.focus();
+        }
 
         // Populate data if provided
         if (Object.keys(data).length > 0) {

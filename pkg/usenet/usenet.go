@@ -254,10 +254,9 @@ type Usenet struct {
 	logger                   zerolog.Logger
 	metadataDir              string
 	nzbStorage               *NZBStorage // File-based NZB metadata storage
-	maxConnections           int         // Provider-wide streaming scheduler width
 	processingMaxConnections int         // Connections allocated per file for parsing and NZB downloads
 	prefetchSize             int64       // Streaming prefetch size in bytes
-	failedFiles              *xsync.Map[string, error]
+	failedFiles              *xsync.Map[string, failedFile]
 	cleanupStop              chan struct{}
 	cleanupWg                sync.WaitGroup
 	closeOnce                sync.Once
@@ -346,13 +345,24 @@ func New() (*Usenet, error) {
 		}
 	}
 
-	maxConns := usenetConfig.MaxConnections
-	if maxConns <= 0 {
-		maxConns = 10
+	// Streaming may use three quarters of the primary providers' connections.
+	// The rest stays free for imports, repairs, and health checks. Backups
+	// count only when no primary is configured.
+	var primaryConns, allConns int
+	for _, p := range usenetConfig.Providers {
+		allConns += p.MaxConnections
+		if !p.Backup {
+			primaryConns += p.MaxConnections
+		}
 	}
+	if primaryConns == 0 {
+		primaryConns = allConns
+	}
+	streamingWorkers := max(primaryConns-primaryConns/4, 1)
+
 	processingMaxConns := usenetConfig.ProcessingMaxConnections
 	if processingMaxConns <= 0 {
-		processingMaxConns = maxConns
+		processingMaxConns = 15
 	}
 
 	prefetchSize, err := config.ParseSize(usenetConfig.ReadAhead)
@@ -365,14 +375,13 @@ func New() (*Usenet, error) {
 		nzbStorage:               nzbStorage,
 		nntp:                     client,
 		analyzer:                 parser.NewParser(client, processingMaxConns, _logger.With().Str("component", "parser").Logger()),
-		fetchScheduler:           reader.NewFetchScheduler(maxConns),
+		fetchScheduler:           reader.NewFetchScheduler(streamingWorkers),
 		logger:                   _logger,
 		metadataDir:              metadataDir,
-		maxConnections:           maxConns,
 		processingMaxConnections: processingMaxConns,
 		prefetchSize:             prefetchSize,
 		fs:                       xsync.NewMap[string, *fsEntry](),
-		failedFiles:              xsync.NewMap[string, error](),
+		failedFiles:              xsync.NewMap[string, failedFile](),
 		cleanupStop:              make(chan struct{}),
 	}
 
@@ -400,7 +409,6 @@ func (u *Usenet) createEntry(file *storage.NZBFile, prefetchSize int64, retentio
 	usenetFS, err := fs.NewFS(
 		fsCtx,
 		u.nntp,
-		u.maxConnections,
 		prefetchSize,
 		volumes,
 		u.logger,
@@ -541,6 +549,7 @@ func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byt
 	if len(content) == 0 {
 		return nil, nil, fmt.Errorf("NZB content is empty")
 	}
+	started := time.Now()
 
 	// Validate NZB content
 	if err := validateNZB(content); err != nil {
@@ -585,16 +594,14 @@ func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byt
 		Str("nzb_id", nzb.ID).
 		Str("name", nzb.Name).
 		Int("groups", len(groups)).
-		Msg("Successfully parsed NZB file")
+		Dur("took", time.Since(started)).
+		Msg("Parsed NZB")
 	return nzb, groups, nil
 }
 
-// Process processes archive files in an NZB (full parse)
+// Process lists the archives of a parsed NZB and checks the result.
 func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[string]*parser.FileGroup) (*storage.NZB, error) {
-	u.logger.Info().
-		Str("nzb_id", nzb.ID).
-		Str("name", nzb.Name).
-		Msg("Processing archive files in NZB")
+	started := time.Now()
 
 	// Process the groups (archives)
 	updatedNZB, err := u.analyzer.Process(ctx, nzb, groups)
@@ -637,7 +644,8 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		Str("nzb_id", updatedNZB.ID).
 		Str("name", updatedNZB.Name).
 		Int("files", len(updatedNZB.Files)).
-		Msg("Successfully processed NZB archives (full parse)")
+		Dur("took", time.Since(started)).
+		Msg("Processed NZB")
 	return updatedNZB, nil
 }
 
@@ -821,6 +829,41 @@ func (u *Usenet) getFile(nzoID, filename string) (*storage.NZBFile, error) {
 	return file, nil
 }
 
+// A file that failed on a missing article stays failed for failedFileRetry.
+// After it, the next open tries the articles again: a provider can miss an
+// article for a short time, for example on a new post. Each failure on a
+// retry doubles the wait, up to failedFileMaxRetry. A failure that comes more
+// than failedFileMaxRetry after the last wait ended starts again at
+// failedFileRetry.
+const (
+	failedFileRetry    = 30 * time.Minute
+	failedFileMaxRetry = 24 * time.Hour
+)
+
+// failedFile is a file that failed on a missing article, the current wait,
+// and the time the wait ends.
+type failedFile struct {
+	err   error
+	wait  time.Duration
+	until time.Time
+}
+
+// markFailed records a failure of the file at key and sets its next wait.
+func (u *Usenet) markFailed(key string, err error) {
+	now := time.Now()
+	u.failedFiles.Compute(key, func(old failedFile, loaded bool) (failedFile, xsync.ComputeOp) {
+		wait := failedFileRetry
+		if loaded && now.Before(old.until.Add(failedFileMaxRetry)) {
+			wait = min(old.wait*2, failedFileMaxRetry)
+			if now.Before(old.until) {
+				// A second reader failed during the same wait.
+				wait = old.wait
+			}
+		}
+		return failedFile{err: err, wait: wait, until: now.Add(wait)}, xsync.UpdateOp
+	})
+}
+
 func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
 	// Check if we have Segments
 	if len(file.Segments) == 0 {
@@ -828,7 +871,18 @@ func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
 	}
 
 	// Check if file was marked as failed previously
-	if cause, ok := u.failedFiles.Load(fsKey(file.NzbID, file.Name)); ok {
+	key := fsKey(file.NzbID, file.Name)
+	if failed, ok := u.failedFiles.Load(key); ok {
+		now := time.Now()
+		if !now.Before(failed.until) {
+			// The wait ended: try again. Keep the entry, so that a new failure
+			// waits longer, until it is too old to count.
+			if !now.Before(failed.until.Add(failedFileMaxRetry)) {
+				u.failedFiles.Delete(key)
+			}
+			return nil
+		}
+		cause := failed.err
 		if nntp.IsArticleNotFoundError(cause) || customerror.IsArticleNotFoundError(cause) {
 			return customerror.NewArticleNotFoundError(cause)
 		}
@@ -894,7 +948,7 @@ func (h *FileHandle) ReadAtContext(ctx context.Context, p []byte, off int64) (in
 		return n, ctx.Err()
 	}
 	if err != nil && nntp.IsArticleNotFoundError(err) {
-		h.u.failedFiles.Store(h.failureKey, err)
+		h.u.markFailed(h.failureKey, err)
 		return n, customerror.NewArticleNotFoundError(err)
 	}
 	return n, err
@@ -909,6 +963,14 @@ func (h *FileHandle) Prefetch(ctx context.Context, off, length int64) {
 		length = h.u.prefetchSize
 	}
 	h.cursor.Prefetch(ctx, off, length)
+}
+
+// SetReadAhead gives the read-ahead to a downstream cache: pos and rate are
+// its reader's position and bytes per second, and end is how far to fetch.
+func (h *FileHandle) SetReadAhead(pos, end, rate int64) {
+	if c, ok := h.cursor.(interface{ SetReadAhead(int64, int64, int64) }); ok {
+		c.SetReadAhead(pos, end, rate)
+	}
 }
 
 // ReleaseCachedRange acknowledges that a downstream persistent cache has
@@ -1005,7 +1067,7 @@ func (u *Usenet) Stream(ctx context.Context, nzoID, filename string, start, end 
 
 	// Mark file as failed if article not found (permanent error)
 	if err != nil && nntp.IsArticleNotFoundError(err) {
-		u.failedFiles.Store(fsKey(nzoID, filename), err)
+		u.markFailed(fsKey(nzoID, filename), err)
 		// Wrap error to mark as permanent
 		return customerror.NewArticleNotFoundError(err)
 	}
@@ -1233,6 +1295,11 @@ func (u *Usenet) StageNZB(id string, content []byte) (string, error) {
 		return "", fmt.Errorf("failed to stage NZB file: %w", err)
 	}
 	return path, nil
+}
+
+// StagedNZBs returns the paths of all staged NZB files.
+func (u *Usenet) StagedNZBs() ([]string, error) {
+	return filepath.Glob(filepath.Join(u.metadataDir, "*.queued"))
 }
 
 // RemoveStagedNZB removes a queued source file after it has been parsed.

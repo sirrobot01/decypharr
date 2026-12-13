@@ -98,23 +98,31 @@ use `"0"` to disable spillover.
 ```json
 {
   "usenet": {
-    "max_connections": 15,
     "processing_max_connections": 15
   }
 }
 ```
 
-- `max_connections`: Per-file streaming connection limit
-- `processing_max_connections`: Per-file parsing and NZB download connection limit
-- Provider `max_connections`: Per-provider limit
+- Provider `max_connections`: The connection limit for one provider.
+- `processing_max_connections`: The connection limit for one file during parsing and NZB downloads.
+
+Streaming uses 75% of the connections of your primary providers. Decypharr keeps the remaining 25% for imports, repairs, and health checks. Backup providers count only when you have no primary provider.
+
+All streams share these connections. When a stream has less data ready ahead of the player, Decypharr gives it the next free connection first. One stream alone can use all streaming connections.
 
 **Example:**
 
-- Global: `15`
 - Provider A: `20`
 - Provider B: `10`
+- `processing_max_connections`: `15`
 
-→ Up to 15 connections per file, split between providers based on priority
+→ Streaming uses up to 22 connections. Each import uses up to 15 connections.
+
+### Download Speed Cap
+
+To set a speed cap, set `max_download_speed` in the general settings. The cap applies to all downloads, debrid and usenet. Refer to [Downloads](../../configuration/#downloads).
+
+To see the total speed of all downloads and the speed cap, open the **Streams** tab on the stats page.
 
 ### Read-Ahead Buffer
 
@@ -127,7 +135,9 @@ use `"0"` to disable spillover.
 }
 ```
 
-Prefetch buffer for smoother playback. Higher = smoother but more memory.
+`read_ahead` is the largest read-ahead for WebDAV, NFS, SMB, and STRM streams. When Decypharr knows the read speed, the read-ahead holds 60 seconds of playback, up to this size. A larger value uses more memory.
+
+The DFS mount sets its own read-ahead, and Usenet downloads only that range. For the DFS mount, `read_ahead` sets only the memory that Usenet can use for each stream (three times `read_ahead`). Refer to [DFS read-ahead](../../mounting/dfs/#read-ahead).
 Read-ahead bodies use an NNTP pipeline after enough work is queued to keep the
 available prefetch workers occupied; shorter ranges retain full connection
 parallelism. `body_pipeline_depth` accepts 1-4: 1 disables pipelining, 2 is the
@@ -203,13 +213,25 @@ grabs a replacement release. The check reads one article per video file.
 
 The default empty `disk_path` keeps the bounded streaming window in memory. Set a path to enable disk-backed rewind buffering, and ensure that location has sufficient free space.
 
+## Missing Articles
+
+Providers sometimes remove articles after a release is posted, for example after a takedown. When no provider has an article, Decypharr can still stream the file:
+
+- Decypharr sends zeros for the missing part. The player shows a short glitch and continues.
+- Decypharr does this only for a small gap: at most 4 articles in a row, at most 64 articles in a file, and at most 2% of the file.
+- Decypharr never sends zeros in the first or last 8MB of a file. Media files keep their headers and indexes there. A media scanner gets an error instead.
+
+When a gap is larger than these limits, the file is broken. The read fails, and Decypharr asks the Arr to grab the release again. Decypharr tries a failed file again after 30 minutes, because a provider can miss an article for a short time. Each time the file fails again, the wait doubles, up to 24 hours. Decypharr does not check failed files in the background. It tries again only when a client opens the file.
+
+To find files with gaps, look for the log message `Article missing on all providers; serving zeros`.
+
 ## Health Checks and Replacement
 
 The health checker samples NZB article availability and can optionally validate
 each media file's container signature. If a file is definitively broken and is
 linked to an Arr item, `auto_repair` deletes it through Arr and triggers a
 replacement search. Connection and provider errors remain inconclusive and do
-not trigger replacement. See the [Health Checker & Repair guide](../repair/) for
+not trigger replacement. See the [Health Checker & Repair guide](../../repair/) for
 configuration and API details.
 
 ## Arr Integration
@@ -228,9 +250,8 @@ See [Sabnzbd Integration](./sabnzbd/) for details.
 
 ### Slow Streaming
 
-1. Increase `max_connections` per provider
-2. Increase global `max_connections`
-3. Increase `read_ahead` buffer
+1. Increase `max_connections` for each provider. This also increases the streaming connections.
+2. Increase the read-ahead: `read_ahead_size` for the DFS mount, or `read_ahead` for WebDAV, NFS, SMB, and STRM.
 
 ### Processing Timeouts
 
@@ -262,7 +283,6 @@ Full Usenet config with optimal settings:
         "priority": 1
       }
     ],
-    "max_connections": 15,
     "processing_max_connections": 15,
     "read_ahead": "32MB",
     "body_pipeline_depth": 2,

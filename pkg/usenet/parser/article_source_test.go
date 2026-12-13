@@ -245,3 +245,31 @@ func TestArticleBrokerDoesNotRetainAliasedMessageIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestArticleBrokerLimitsEachJob(t *testing.T) {
+	t.Parallel()
+
+	backend := &fakeArticleBackend{release: make(chan struct{})}
+	broker := newArticleBroker(backend, 3, 1<<20)
+
+	var wg sync.WaitGroup
+	for job := range 2 {
+		ctx := withSlots(t.Context(), 3)
+		for index := range 6 {
+			wg.Go(func() {
+				_, _ = broker.Body(ctx, fmt.Sprintf("job-%d-article-%d@example", job, index))
+			})
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for backend.maxActive.Load() < 6 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // let an over-limit fetch show
+	got := backend.maxActive.Load()
+	close(backend.release)
+	wg.Wait()
+	if got != 6 {
+		t.Fatalf("maximum network concurrency = %d, want 6 (3 for each job)", got)
+	}
+}

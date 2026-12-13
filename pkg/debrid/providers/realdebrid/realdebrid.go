@@ -62,11 +62,14 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 	}
 
 	cfg := config.Get()
+	accounts := account.NewManager(dc, ratelimits["download"], _log)
+	throttle := accounts.Throttle(dc.APIKey)
 
 	opts := []request.ClientOption{
 		request.WithHeaders(headers),
 		request.WithMaxRetries(cfg.Retries),
 		request.WithRateLimiter(ratelimits["main"]),
+		request.WithThrottle(throttle),
 		request.WithRetryableStatus(http.StatusTooManyRequests),
 		request.WithProxy(dc.Proxy),
 	}
@@ -77,13 +80,14 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		request.WithMaxRetries(4),
 		request.WithRetryableStatus(429),
 		request.WithRateLimiter(ratelimits["repair"]),
+		request.WithThrottle(throttle),
 		request.WithProxy(dc.Proxy),
 	}
 
 	r := &RealDebrid{
 		Host:                  "https://api.real-debrid.com/rest/1.0",
 		APIKey:                dc.APIKey,
-		accountsManager:       account.NewManager(dc, ratelimits["download"], _log),
+		accountsManager:       accounts,
 		autoExpiresLinksAfter: autoExpiresLinksAfter,
 		client:                request.New(opts...),
 		repairClient:          request.New(repairOpts...),
@@ -185,7 +189,7 @@ func (r *RealDebrid) doPostFormWithClient(ctx context.Context, client *request.C
 	if err != nil {
 		return nil, err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if result != nil && resp.ContentLength != 0 {
@@ -546,6 +550,9 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 			return t, err
 		}
 
+		if resp.StatusCode == http.StatusNotFound {
+			return t, customerror.TorrentNotFoundError
+		}
 		if resp.StatusCode != http.StatusOK {
 			return t, fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode)
 		}
@@ -570,7 +577,7 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 			t.Status = types.TorrentStatusDownloading
 			t.Files = r.getTorrentFiles(t, data)
 			if len(t.Files) == 0 {
-				return t, fmt.Errorf("no valid files found")
+				return t, fmt.Errorf("torrent %s: no valid files found: %w", t.Name, customerror.TorrentFailedError)
 			}
 			filesId := make([]string, 0)
 			for _, f := range t.Files {
@@ -610,7 +617,7 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 				Str("debrid_status", debridStatus).
 				Str("mapped_status", string(t.Status)).
 				Msg("Unexpected debrid status, treating as error")
-			return t, fmt.Errorf("torrent: %s has error status: %s", t.Name, debridStatus)
+			return t, fmt.Errorf("torrent %s has status %s: %w", t.Name, debridStatus, customerror.TorrentFailedError)
 		}
 	}
 }
@@ -625,7 +632,7 @@ func (r *RealDebrid) DeleteTorrent(torrentId string) error {
 	if err != nil {
 		return err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode)
@@ -702,7 +709,7 @@ func (r *RealDebrid) CheckFile(ctx context.Context, infohash, link string) error
 	if err != nil {
 		return err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return customerror.HosterUnavailableError
@@ -788,7 +795,7 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 	if err != nil {
 		return 0, torrents, err
 	}
-	defer request.DrainAndClose(resp.Body)
+	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNoContent {
 		return 0, torrents, nil
@@ -1026,7 +1033,7 @@ func (r *RealDebrid) deleteDownloadLink(account *account.Account, downloadLink t
 	if err != nil {
 		return err
 	}
-	request.DrainAndClose(resp.Body)
+	resp.Body.Close()
 	return nil
 }
 
