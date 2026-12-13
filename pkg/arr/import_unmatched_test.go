@@ -3,11 +3,15 @@ package arr
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/sirrobot01/decypharr/internal/request"
 )
 
 const testQuality = `{"quality":{"id":3,"name":"WEBDL-1080p"},"revision":{"version":1,"real":0,"isRepack":false}}`
@@ -107,5 +111,48 @@ func TestManualImportSendsNothingWhenSonarrMatchedNoFile(t *testing.T) {
 	}
 	if got := sonarr.commands.Load(); got != 0 {
 		t.Fatalf("commands = %d, want 0", got)
+	}
+}
+
+func TestManualImportWaitsForASlowLookup(t *testing.T) {
+	// Sonarr inspects every file before it answers, which can take longer than
+	// ordinary API calls are allowed to wait.
+	sonarr := &fakeSonarr{candidates: []string{sonarrCandidate("/downloads/Show.S01/Show.S01E01.mkv", 101)}}
+	var lookups atomic.Int64
+	inner := sonarr.serve(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v3/manualimport" {
+			lookups.Add(1)
+			time.Sleep(400 * time.Millisecond)
+		}
+		proxy, err := http.NewRequestWithContext(r.Context(), r.Method, inner.URL+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		proxy.Header = r.Header
+		resp, err := http.DefaultClient.Do(proxy)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(server.Close)
+
+	s := testService(Arr{Host: server.URL, Token: "secret", Type: Sonarr})
+	// Ordinary reads give up long before the lookup answers.
+	s.client = request.New(request.WithTimeout(0), request.WithMaxRetries(5), request.WithResponseHeaderTimeout(100*time.Millisecond))
+
+	if err := s.ManualImport(t.Context(), "arr", "pack-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("lookups = %d, want 1", got)
+	}
+	if got := sonarr.commands.Load(); got != 1 {
+		t.Fatalf("commands = %d, want 1", got)
 	}
 }
