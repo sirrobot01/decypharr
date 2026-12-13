@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -25,9 +26,21 @@ type Service struct {
 
 	client   *request.Client
 	mutation *request.Client
-	logger   zerolog.Logger
-	cleanups singleflight.Group
+	// slowReads is for reads the arr takes minutes to answer, such as listing a
+	// download's files for manual import.
+	slowReads *request.Client
+	logger    zerolog.Logger
+	cleanups  singleflight.Group
+
+	// importsMu guards imports: per arr, the downloads queue cleanup has
+	// already sent a manual import for.
+	importsMu sync.Mutex
+	imports   map[string]map[string]struct{}
 }
+
+// slowReadTimeout is how long a slow read may wait for the arr to start
+// answering.
+const slowReadTimeout = 10 * time.Minute
 
 func New() *Service {
 	service := &Service{
@@ -42,6 +55,14 @@ func New() *Service {
 		mutation: request.New(
 			request.WithTimeout(0),
 			request.WithMaxRetries(0),
+		),
+		// Sonarr inspects every file in a download before it answers a
+		// manualimport lookup, which takes minutes for a large pack on a busy
+		// server. Retrying a lookup that timed out only starts that work again.
+		slowReads: request.New(
+			request.WithTimeout(0),
+			request.WithMaxRetries(1),
+			request.WithResponseHeaderTimeout(slowReadTimeout),
 		),
 	}
 	for _, configured := range config.Get().Arrs {

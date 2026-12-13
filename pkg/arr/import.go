@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -76,7 +77,7 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 
 	var candidates []ImportResponseSchema
 	query := url.Values{"downloadId": {downloadID}}
-	resp, err := s.get(ctx, instance, "api/v3/manualimport?"+query.Encode(), &candidates)
+	resp, err := s.do(ctx, s.slowReads, instance, http.MethodGet, "api/v3/manualimport?"+query.Encode(), nil, decodeResponseInto(&candidates))
 	if err != nil {
 		return fmt.Errorf("manual import lookup: %w", err)
 	}
@@ -91,6 +92,20 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 	for _, candidate := range candidates {
 		if instance.Type == Radarr && candidate.Movie.Id <= 0 {
 			return fmt.Errorf("manual import: no movie matched for %q", candidate.Path)
+		}
+		// Sonarr lists every file in the download, including ones it could not
+		// match to an episode (an extra episode, a sample). Sending one of those
+		// with no episode IDs throws in Sonarr's ManualImport command after the
+		// files before it are imported, so the download never completes and the
+		// next cleanup imports those files again.
+		if instance.Type == Sonarr && (candidate.Series.Id <= 0 || len(candidate.Episodes) == 0) {
+			s.logger.Warn().
+				Str("arr", name).
+				Str("download_id", downloadID).
+				Str("path", candidate.Path).
+				Str("reason", candidateRejections(candidate)).
+				Msg("Manual import: skipping a file the arr did not match to an episode")
+			continue
 		}
 		if len(candidate.Quality) == 0 || string(candidate.Quality) == "null" {
 			return fmt.Errorf("manual import: no quality returned for %q", candidate.Path)
@@ -118,6 +133,10 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		})
 	}
 
+	if len(files) == 0 {
+		return fmt.Errorf("manual import: no file in download %q matched an episode", downloadID)
+	}
+
 	_, err = s.command(ctx, instance, struct {
 		Name       string             `json:"name"`
 		Files      []ManualImportFile `json:"files"`
@@ -127,4 +146,16 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		return fmt.Errorf("manual import: %w", err)
 	}
 	return nil
+}
+
+// candidateRejections joins the reasons the arr gave for rejecting a file.
+func candidateRejections(candidate ImportResponseSchema) string {
+	reasons := make([]string, 0, len(candidate.Rejections))
+	for _, rejection := range candidate.Rejections {
+		reasons = append(reasons, rejection.Reason)
+	}
+	if len(reasons) == 0 {
+		return "no episode matched"
+	}
+	return strings.Join(reasons, "; ")
 }
