@@ -194,7 +194,7 @@ func (s *Service) Commands(ctx context.Context, name string) ([]Command, error) 
 	}
 
 	var commands []Command
-	resp, err := s.get(ctx, instance, "api/v3/command", &commands)
+	resp, err := s.get(ctx, instance, fmt.Sprintf("api/%s/command", instance.Type.APIVersion()), &commands)
 	if err != nil {
 		return nil, fmt.Errorf("list arr commands: %w", err)
 	}
@@ -206,7 +206,7 @@ func (s *Service) Commands(ctx context.Context, name string) ([]Command, error) 
 
 func (s *Service) command(ctx context.Context, instance Arr, payload any) (Command, error) {
 	var command Command
-	resp, err := s.mutate(ctx, instance, http.MethodPost, "api/v3/command", payload, &command)
+	resp, err := s.mutate(ctx, instance, http.MethodPost, fmt.Sprintf("api/%s/command", instance.Type.APIVersion()), payload, &command)
 	if err != nil {
 		if dispatched(resp, err) {
 			return Command{}, UnknownMutationOutcome(fmt.Errorf("submit arr command: %w", err), 0)
