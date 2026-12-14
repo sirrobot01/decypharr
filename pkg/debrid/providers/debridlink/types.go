@@ -20,6 +20,7 @@ type _torrentInfo struct {
 	Wait           bool    `json:"wait"`
 	PeersConnected int     `json:"peersConnected"`
 	Status         int     `json:"status"`
+	IsZip          bool    `json:"isZip"`
 	TotalSize      int64   `json:"totalSize"`
 	Files          []struct {
 		ID              string `json:"id"`
