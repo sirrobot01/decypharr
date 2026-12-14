@@ -23,6 +23,18 @@ const (
 	Others   Type = "others"
 )
 
+// APIVersion reports the REST API version the application serves. Lidarr and
+// Readarr only implement v1; Sonarr and Radarr serve v3. Unknown types assume
+// v3, the same default Probe starts from.
+func (t Type) APIVersion() string {
+	switch t {
+	case Lidarr, Readarr:
+		return "v1"
+	default:
+		return "v3"
+	}
+}
+
 type Source string
 
 const (

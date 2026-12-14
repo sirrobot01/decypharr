@@ -95,7 +95,8 @@ func (s *Service) Queue(ctx context.Context, name string) ([]QueueSchema, error)
 	for page := 1; ; page++ {
 		query := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {"200"}}
 		var response QueueResponseScheme
-		resp, err := s.get(ctx, instance, "api/v3/queue?"+query.Encode(), &response)
+		endpoint := fmt.Sprintf("api/%s/queue?%s", instance.Type.APIVersion(), query.Encode())
+		resp, err := s.get(ctx, instance, endpoint, &response)
 		if err != nil {
 			return items, err
 		}
@@ -209,7 +210,8 @@ func (s *Service) removeQueueItems(ctx context.Context, name string, ids []int, 
 		Ids []int `json:"ids"`
 	}{Ids: ids}
 
-	resp, err := s.mutate(ctx, instance, http.MethodDelete, "api/v3/queue/bulk?"+query.Encode(), payload, nil)
+	endpoint := fmt.Sprintf("api/%s/queue/bulk?%s", instance.Type.APIVersion(), query.Encode())
+	resp, err := s.mutate(ctx, instance, http.MethodDelete, endpoint, payload, nil)
 	if err != nil {
 		return fmt.Errorf("remove queue items: %w", err)
 	}

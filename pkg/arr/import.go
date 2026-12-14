@@ -76,7 +76,8 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 
 	var candidates []ImportResponseSchema
 	query := url.Values{"downloadId": {downloadID}}
-	resp, err := s.get(ctx, instance, "api/v3/manualimport?"+query.Encode(), &candidates)
+	endpoint := fmt.Sprintf("api/%s/manualimport?%s", instance.Type.APIVersion(), query.Encode())
+	resp, err := s.get(ctx, instance, endpoint, &candidates)
 	if err != nil {
 		return fmt.Errorf("manual import lookup: %w", err)
 	}
