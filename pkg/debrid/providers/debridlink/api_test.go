@@ -194,3 +194,19 @@ func TestProfileReadsPremiumLeftAsSeconds(t *testing.T) {
 		t.Fatalf("expiration is %s away, want one day", left)
 	}
 }
+
+func TestListSkipsTheZipOfLargeTorrents(t *testing.T) {
+	provider := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("perPage"); got != "500" {
+			t.Errorf("perPage = %s", got)
+		}
+		_, _ = fmt.Fprint(w, `{"success":true,"value":[{"id":"t","status":8,"downloadPercent":100,"isZip":true,"files":[{"id":"z","name":"season.mkv","size":2000}]}]}`)
+	})
+	torrents, err := provider.GetTorrents()
+	if err != nil {
+		t.Fatalf("GetTorrents() error = %v", err)
+	}
+	if len(torrents) != 1 || len(torrents[0].Files) != 0 {
+		t.Fatalf("torrents = %#v, want one without files", torrents)
+	}
+}

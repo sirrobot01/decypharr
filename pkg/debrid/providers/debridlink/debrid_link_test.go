@@ -90,7 +90,7 @@ func TestGetTorrentsKeepsPagingPastUnfinishedPages(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("page") == "0" {
-			_, _ = fmt.Fprint(w, page(4, 100, "active"))
+			_, _ = fmt.Fprint(w, page(4, maxPerPage, "active"))
 			return
 		}
 		_, _ = fmt.Fprint(w, page(100, 3, "done"))

@@ -32,6 +32,8 @@ const (
 	floodPause = time.Hour
 
 	profileCacheDuration = time.Hour
+	// maxPerPage is the largest page size accepted by the list endpoints.
+	maxPerPage = 500
 )
 
 type DebridLink struct {
@@ -410,11 +412,10 @@ func (dl *DebridLink) GetDownloadUncached() bool {
 
 func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 	page := 0
-	perPage := 100
 	torrents := make([]*types.Torrent, 0)
 	var fetchErr error
 	for {
-		t, listed, err := dl.getTorrents(page, perPage)
+		t, listed, err := dl.getTorrents(page, maxPerPage)
 		if err != nil {
 			fetchErr = err
 			break
@@ -422,7 +423,7 @@ func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 		torrents = append(torrents, t...)
 		// A page can hold only unfinished torrents, so the filtered result
 		// says nothing about whether another page exists.
-		if listed < perPage {
+		if listed < maxPerPage {
 			break
 		}
 		page++
@@ -435,15 +436,15 @@ func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 
 func (dl *DebridLink) fetchDownloadLinks(account *account.Account) ([]types.DownloadLink, error) {
 	links := make([]types.DownloadLink, 0)
-	limit := 100
 	page := 0
 	for {
-		data, err := dl._fetchDownloadLinks(account, page, limit)
+		data, listed, err := dl._fetchDownloadLinks(account, page, maxPerPage)
 		if err != nil {
 			return links, err
 		}
 		links = append(links, data...)
-		if len(data) < limit {
+		// Expired links are filtered out, so count what the page listed.
+		if listed < maxPerPage {
 			break
 		}
 		page++
@@ -451,31 +452,28 @@ func (dl *DebridLink) fetchDownloadLinks(account *account.Account) ([]types.Down
 	return links, nil
 }
 
-func (dl *DebridLink) _fetchDownloadLinks(account *account.Account, page, limit int) ([]types.DownloadLink, error) {
+func (dl *DebridLink) _fetchDownloadLinks(account *account.Account, page, limit int) ([]types.DownloadLink, int, error) {
 	links := make([]types.DownloadLink, 0)
 
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/downloader/list?page=%d&perPage=%d", dl.Host, page, limit), nil)
 	if err != nil {
-		return links, err
+		return links, 0, err
 	}
 
 	// This runs on a timer, so a refusal waits for the next run. A retry here
 	// would only walk into the flood limit.
 	resp, err := account.Client().DoOnce(req)
 	if err != nil {
-		return links, err
+		return links, 0, err
 	}
 	var res DownloadLinksResponse
 	if _, err := dl.read(resp, &res); err != nil {
-		return links, err
+		return links, 0, err
 	}
 	if !res.Success || res.Value == nil {
-		return links, fmt.Errorf("error getting download links")
+		return links, 0, fmt.Errorf("error getting download links")
 	}
 	data := *res.Value
-	if len(data) == 0 {
-		return links, nil
-	}
 	for _, l := range data {
 		created := time.Unix(l.Created, 0)
 		if created.IsZero() {
@@ -497,7 +495,7 @@ func (dl *DebridLink) _fetchDownloadLinks(account *account.Account, page, limit 
 		}
 		links = append(links, link)
 	}
-	return links, nil
+	return links, len(data), nil
 }
 
 func (dl *DebridLink) RefreshDownloadLinks() error {
@@ -526,6 +524,11 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, int, err
 	for _, t := range data {
 		if torrentStatus(t) != types.TorrentStatusDownloaded {
 			continue
+		}
+		// The list returns a single ZIP in place of the files of large
+		// torrents. Drop it so that UpdateTorrent fetches the real ones.
+		if t.IsZip {
+			t.Files = nil
 		}
 		torrent := &types.Torrent{InfoHash: t.HashString}
 		dl.applyTorrent(torrent, t)
