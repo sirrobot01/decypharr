@@ -169,7 +169,7 @@ func New() *Manager {
 
 	streamClient := &http.Client{
 		Timeout:   0,
-		Transport: bandwidth.Transport(transport),
+		Transport: bandwidth.Transport(chunkTransport{rt: transport}),
 	}
 
 	usenetTimeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
