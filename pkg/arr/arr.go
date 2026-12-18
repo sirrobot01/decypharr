@@ -20,6 +20,7 @@ const (
 	Lidarr   Type = "lidarr"
 	Readarr  Type = "readarr"
 	Prowlarr Type = "prowlarr"
+	Chaptarr Type = "chaptarr"
 	Others   Type = "others"
 )
 
@@ -28,6 +29,12 @@ type Source string
 const (
 	SourceAuto   Source = "auto"
 	SourceManual Source = "manual"
+)
+
+// API roots. Lidarr and Readarr serve v1; the Sonarr and Radarr family serves v3.
+const (
+	APIv1 = "api/v1"
+	APIv3 = "api/v3"
 )
 
 // Arr is one configured Arr instance. It carries no behaviour: every call to
@@ -41,6 +48,17 @@ type Arr struct {
 	DownloadUncached *bool  `json:"download_uncached"`
 	SelectedDebrid   string `json:"selected_debrid,omitempty"`
 	Source           Source `json:"source,omitempty"`
+}
+
+// APIRoot is the API path every request to this instance must use. Lidarr,
+// Readarr and Chaptarr serve v1; the Sonarr and Radarr family serves v3.
+func (a Arr) APIRoot() string {
+	switch a.Type {
+	case Lidarr, Readarr, Chaptarr:
+		return APIv1
+	default:
+		return APIv3
+	}
 }
 
 // Reachable reports whether the instance carries enough to be called.
@@ -142,6 +160,8 @@ func inferType(host, name string) Type {
 		return Readarr
 	case strings.Contains(host, "prowlarr") || strings.Contains(name, "prowlarr"):
 		return Prowlarr
+	case strings.Contains(host, "chaptarr") || strings.Contains(name, "chaptarr"):
+		return Chaptarr
 	default:
 		return Others
 	}
@@ -159,6 +179,8 @@ func typeFromAppName(appName string) Type {
 		return Readarr
 	case "prowlarr":
 		return Prowlarr
+	case "chaptarr":
+		return Chaptarr
 	default:
 		return Others
 	}
