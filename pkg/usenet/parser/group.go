@@ -197,18 +197,25 @@ func (p *NZBParser) groupProcessedFiles(allFiles []contentResult) map[string]*Fi
 			}
 		}
 
-		var groupKey string
+		var baseName string
 		if item.actualFilename != "" && item.actualFilename != item.file.Filename {
-			groupKey = p.getBaseFilename(item.actualFilename)
+			baseName = p.getBaseFilename(item.actualFilename)
 		} else {
-			groupKey = item.file.BaseFilename
+			baseName = item.file.BaseFilename
+		}
+		// A release can post a video plainly and an archive of it under the
+		// same base name. They are different files and must not share a
+		// group, or the archive volumes would be served as part of the video.
+		groupKey := baseName
+		if g, ok := groups[groupKey]; ok && typesConflict(g.Type, item.fileType) {
+			groupKey = typedGroupKey(baseName, item.fileType)
 		}
 
 		group, exists := groups[groupKey]
 		if !exists {
 			group = &FileGroup{
 				ActualFilename: item.actualFilename,
-				BaseName:       groupKey,
+				BaseName:       baseName,
 				Type:           item.fileType,
 				Files:          []manifest.File{},
 				fileMeta:       make(map[string]filePartMeta),
@@ -225,6 +232,18 @@ func (p *NZBParser) groupProcessedFiles(allFiles []contentResult) map[string]*Fi
 	}
 
 	return groups
+}
+
+// typesConflict reports whether files of types a and b cannot share a group.
+// A file whose type is not known yet may still join any group.
+func typesConflict(a, b storage.NZBFileType) bool {
+	return a != b && a != storage.NZBFileTypeUnknown && b != storage.NZBFileTypeUnknown
+}
+
+// typedGroupKey keys a group that shares its base name with a group of
+// another type.
+func typedGroupKey(baseName string, t storage.NZBFileType) string {
+	return baseName + "\x00" + string(t)
 }
 
 // add puts a posted file and what content detection learned about it into

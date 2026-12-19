@@ -224,7 +224,11 @@ func (p *NZBParser) mergeObfuscatedRarGroups(groups map[string]*FileGroup) map[s
 	result := make(map[string]*FileGroup)
 	result[mergedGroup.BaseName] = mergedGroup
 	for _, group := range otherGroups {
-		result[group.BaseName] = group
+		key := group.BaseName
+		if _, taken := result[key]; taken {
+			key = typedGroupKey(group.BaseName, group.Type)
+		}
+		result[key] = group
 	}
 
 	p.logger.Info().

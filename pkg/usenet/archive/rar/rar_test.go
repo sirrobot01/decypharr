@@ -166,7 +166,7 @@ func TestList(t *testing.T) {
 			if err := l.parse(vs, all); err != nil {
 				t.Fatal(err)
 			}
-			full, err := merge(vs)
+			full, err := l.merge(vs)
 			if err != nil {
 				t.Fatal(err)
 			}

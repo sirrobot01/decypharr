@@ -136,7 +136,8 @@ func (u *Usenet) VerifyFile(ctx context.Context, nzoID, filename string) error {
 }
 
 // verifyNZBContent is the import-time content gate: it head-verifies every
-// media file of a just-processed NZB. Definitive failures (no
+// media file of a just-processed NZB, then checks the file's container
+// layout against its served size (VerifyFileLayout). Definitive failures (no
 // container signature, head article missing) fail the NZB so the arr grabs a
 // replacement release. Connection-level errors are non-fatal, matching
 // checkNZBAvailability — a provider hiccup must not fail an import.
@@ -153,6 +154,9 @@ func (u *Usenet) verifyNZBContent(ctx context.Context, nzb *storage.NZB) error {
 			return nil // cancelled/timed out: not a content failure
 		}
 		err := u.VerifyFileHead(ctx, file)
+		if err == nil {
+			err = u.VerifyFileLayout(ctx, file)
+		}
 		if err == nil {
 			continue
 		}

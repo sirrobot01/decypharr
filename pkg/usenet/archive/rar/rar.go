@@ -12,7 +12,9 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf16"
@@ -49,6 +51,13 @@ const (
 	head4File = 0x74
 	head4End  = 0x7b
 
+	main4FirstVolume = 0x0100
+	end4DataCRC      = 0x0002
+	end4VolNumber    = 0x0008
+	// The end block holds at most the base header, a data CRC, a volume
+	// number and 7 reserved bytes.
+	maxEnd4 = 7 + 4 + 2 + 7
+
 	flag4LongBlock   = 0x8000
 	main4Password    = 0x0080
 	file4SplitBefore = 0x0001
@@ -80,10 +89,12 @@ var (
 // volume is what one volume's headers say.
 type volume struct {
 	v5 bool
-	// num is the RAR volume number. RAR4 keeps it after the data, which is
-	// not read, so there it is the index in vols.
+	// num is the RAR volume number. RAR4 keeps it in the end block, which
+	// not every writer fills in; without it num is the index in vols.
 	num   int
 	parts []part
+	// numbered is false when num is only the index in vols.
+	numbered bool
 }
 
 // part is a file header and the data that follows it in one volume.
@@ -108,12 +119,16 @@ type lister struct {
 }
 
 // List returns the files in the RAR archive held by r, whose volumes are vols
-// laid end to end. Parts are ordered by the volume number in the RAR5
-// headers, and by the order of vols for RAR4.
+// laid end to end. Parts are ordered by the volume number in the volume
+// headers: the RAR5 main header, or the RAR4 first-volume flag and end block.
+// RAR4 volumes that carry no number keep the order of vols. A missing volume,
+// or two different volumes with the same number, is an error.
 //
-// For a regular release, where one file runs through equal-sized volumes,
-// only the first, second and last volumes and a few samples are read; the
-// data ranges of the other volumes follow from their sizes.
+// For a regular release, where one file runs through equal-sized volumes
+// whose names number them in order, only the first, second and last volumes
+// and a few samples are read; the data ranges of the other volumes follow
+// from their sizes. When the names do not give the order, as with obfuscated
+// posts, every volume is read.
 func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entry, error) {
 	n := len(vols)
 	if n == 0 {
@@ -134,6 +149,13 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 	picks := []int{0, 1, n - 1}
 	if n <= 5 {
 		picks = []int{0, 1, 2, 3, 4}[:n]
+	} else if !namesInOrder(vols) {
+		// Without names to go by, a volume that is not read could sit
+		// anywhere in the set.
+		picks = make([]int, n)
+		for i := range picks {
+			picks[i] = i
+		}
 	} else {
 		// The RAR5 volume number grows to two bytes at 128 and to three at
 		// 16384, which can move the data start. Those volumes serve as the
@@ -162,7 +184,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 			return nil, err
 		}
 	}
-	return merge(vs)
+	return l.merge(vs)
 }
 
 func (l *lister) parse(vs []*volume, idx []int) error {
@@ -181,7 +203,7 @@ func (l *lister) parse(vs []*volume, idx []int) error {
 				vs[i], err = l.volume5(&c)
 			case string(sig[:len(sig4)]) == sig4:
 				vs[i], err = l.volume4(&c)
-				if err == nil {
+				if err == nil && !vs[i].numbered {
 					vs[i].num = i
 				}
 			default:
@@ -253,7 +275,7 @@ func (l *lister) infer(vs []*volume) bool {
 	return true
 }
 
-func merge(vs []*volume) ([]archive.Entry, error) {
+func (l *lister) merge(vs []*volume) ([]archive.Entry, error) {
 	order := make([]int, len(vs))
 	for i, v := range vs {
 		if v.v5 != vs[0].v5 {
@@ -264,6 +286,10 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 	slices.SortStableFunc(order, func(a, b int) int {
 		return cmp.Compare(vs[a].num, vs[b].num)
 	})
+	order, err := l.checkOrder(vs, order)
+	if err != nil {
+		return nil, err
+	}
 
 	var entries []archive.Entry
 	open := map[string]int{}
@@ -303,7 +329,8 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 }
 
 func (l *lister) volume5(c *cursor) (*volume, error) {
-	v := &volume{v5: true}
+	// A main header without a volume number belongs to the first volume.
+	v := &volume{v5: true, numbered: true}
 	var key, plain []byte
 	for pos := int64(len(sig5)); pos < c.size; {
 		var body []byte
@@ -475,6 +502,11 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 	// With encrypted headers every header after the main one is an 8-byte
 	// salt and the header, AES-CBC encrypted and padded to the block size.
 	var encrypted bool
+	defer func() {
+		if !v.numbered && !encrypted {
+			v.num, v.numbered = endVolume4(c)
+		}
+	}()
 	for pos := int64(len(sig4)); pos+7 <= c.size; {
 		var h []byte
 		var end int64
@@ -538,6 +570,9 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 		case head4End:
 			return v, nil
 		case head4Main:
+			if flags&main4FirstVolume != 0 {
+				v.num, v.numbered = 0, true
+			}
 			if flags&main4Password != 0 {
 				if l.password == "" {
 					return nil, fmt.Errorf("headers are encrypted: %w", archive.ErrPassword)
@@ -751,4 +786,126 @@ func (f *fields) next(n uint64) []byte {
 	b := f.b[:n]
 	f.b = f.b[n:]
 	return b
+}
+
+// endVolume4 reads the volume number from the end block that closes a RAR4
+// volume, when the writer stored one.
+func endVolume4(c *cursor) (int, bool) {
+	n := int64(min(maxEnd4+8, c.size))
+	b, err := c.bytes(c.size-n, int(n))
+	if err != nil {
+		return 0, false
+	}
+	b = slices.Clone(b)
+	for i := len(b) - 7; i >= 0; i-- {
+		size := int(le.Uint16(b[i+5:]))
+		if b[i+2] != head4End || size < 7 || i+size > len(b) {
+			continue
+		}
+		h := b[i : i+size]
+		if uint16(crc32.ChecksumIEEE(h[2:])) != le.Uint16(h) {
+			continue
+		}
+		flags := le.Uint16(h[3:])
+		at := 7
+		if flags&end4DataCRC != 0 {
+			at += 4
+		}
+		if flags&end4VolNumber == 0 || at+2 > size {
+			return 0, false
+		}
+		return int(le.Uint16(h[at:])), true
+	}
+	return 0, false
+}
+
+// checkOrder drops repeated copies of a volume from order, which is sorted by
+// volume number, and fails when the numbers have a gap or two different
+// volumes share a number.
+func (l *lister) checkOrder(vs []*volume, order []int) ([]int, error) {
+	kept := order[:0:0]
+	for _, i := range order {
+		if len(kept) > 0 {
+			j := kept[len(kept)-1]
+			if vs[j].num == vs[i].num {
+				same, err := l.sameVolume(j, i)
+				if err != nil {
+					return nil, err
+				}
+				if !same {
+					return nil, fmt.Errorf("rar: volumes %q and %q are both volume %d but differ: %w",
+						l.vols[j].Name, l.vols[i].Name, vs[i].num, archive.ErrFormat)
+				}
+				continue
+			}
+		}
+		kept = append(kept, i)
+	}
+	for k, i := range kept {
+		if vs[i].num != k {
+			return nil, fmt.Errorf("rar: volume %d is missing: %w", k, archive.ErrFormat)
+		}
+	}
+	return kept, nil
+}
+
+// sameVolume reports whether volumes a and b look like two posts of the same
+// volume: the same size, the same leading bytes and the same trailing bytes.
+func (l *lister) sameVolume(a, b int) (bool, error) {
+	if l.vols[a].Size != l.vols[b].Size {
+		return false, nil
+	}
+	size := l.vols[a].Size
+	head := min(size, 64<<10)
+	tail := min(size-head, 4<<10)
+	for _, rg := range [][2]int64{{0, head}, {size - tail, tail}} {
+		x, y := make([]byte, rg[1]), make([]byte, rg[1])
+		if _, err := l.r.ReadAt(x, l.starts[a]+rg[0]); err != nil && err != io.EOF {
+			return false, err
+		}
+		if _, err := l.r.ReadAt(y, l.starts[b]+rg[0]); err != nil && err != io.EOF {
+			return false, err
+		}
+		if !bytes.Equal(x, y) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+var (
+	partName = regexp.MustCompile(`(?i)\.part0*(\d+)\.rar$`)
+	oldName  = regexp.MustCompile(`(?i)\.(rar|[r-z]\d\d)$`)
+)
+
+// namesInOrder reports whether every volume name gives a volume number and
+// the names count up from the first volume in the order of vols.
+func namesInOrder(vols []archive.Volume) bool {
+	for i, v := range vols {
+		n, ok := nameVolume(v.Name)
+		if !ok || n != i {
+			return false
+		}
+	}
+	return true
+}
+
+// nameVolume returns the volume number a RAR volume name gives: name.partN.rar
+// is volume N-1; name.rar is volume 0, then name.r00 to name.r99, name.s00
+// and on.
+func nameVolume(name string) (int, bool) {
+	if m := partName.FindStringSubmatch(name); m != nil {
+		n, err := strconv.Atoi(m[1])
+		return n - 1, err == nil && n > 0
+	}
+	m := oldName.FindStringSubmatch(name)
+	if m == nil {
+		return 0, false
+	}
+	ext := strings.ToLower(m[1])
+	if ext == "rar" {
+		return 0, true
+	}
+	n, _ := strconv.Atoi(ext[1:])
+	return 1 + int(ext[0]-'r')*100 + n, true
 }

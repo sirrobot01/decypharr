@@ -177,6 +177,7 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 	if groupErr != nil {
 		return nil, groupErr
 	}
+	files = p.dropDuplicateNames(nzb.Name, files)
 
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no valid files found in NZB")
@@ -423,30 +424,34 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		FileType: group.Type,
 	}
 
-	currentOffset := int64(0)
-	for index, nzbFile := range group.Files {
-		totalSize, segments := getNZBSegments(index, nzbFile, group)
-		if len(segments) == 0 && len(nzbFile.Segments) > 0 {
-			// getNZBSegments rejected the sub-file (missing/duplicate segment
-			// numbers). Silently dropping it would splice a hole into the
-			// middle of the merged stream; fail the whole file instead.
-			p.logger.Warn().
-				Str("group", group.BaseName).
-				Str("file", nzbFile.Filename).
-				Msg("Incomplete or inconsistent segment numbering; rejecting media file")
-			return nil
+	// Posted files of one media group share a base name. They are copies of
+	// the same video (a repost, or the same release posted twice), never parts
+	// of one: joining them serves a file that runs on into a second copy.
+	// Serve the most complete copy.
+	best := 0
+	for i, f := range group.Files {
+		if len(f.Segments) > len(group.Files[best].Segments) {
+			best = i
 		}
-		// getNZBSegments describes offsets within one raw posted file. A
-		// logical media group can concatenate multiple posted files, so rebase
-		// the logical output offsets for each appended file.
-		for i := range segments {
-			segments[i].StartOffset += currentOffset
-			segments[i].EndOffset += currentOffset
-		}
-		file.Segments = append(file.Segments, segments...)
-		currentOffset += totalSize
 	}
-	file.Size = currentOffset
+	if len(group.Files) > 1 {
+		p.logger.Warn().
+			Str("group", group.BaseName).
+			Int("posted_files", len(group.Files)).
+			Msg("Media group holds several posted copies; serving one")
+	}
+	totalSize, segments := getNZBSegments(best, group.Files[best], group)
+	if len(segments) == 0 {
+		// getNZBSegments rejected the file (missing/duplicate segment
+		// numbers); serving it would leave a hole in the stream.
+		p.logger.Warn().
+			Str("group", group.BaseName).
+			Str("file", group.Files[best].Filename).
+			Msg("Incomplete or inconsistent segment numbering; rejecting media file")
+		return nil
+	}
+	file.Segments = segments
+	file.Size = totalSize
 	return file
 }
 
@@ -460,4 +465,43 @@ func determineNZBName(filename string, meta map[string]string) string {
 		filename = title
 	}
 	return utils.RemoveInvalidChars(filename)
+}
+
+// dropDuplicateNames drops a second copy of a file: same name and same size.
+// A release that posts a video both plainly and inside an archive yields two
+// such files; the plain one is kept, as it maps straight onto its articles.
+// Files that only share a name are left alone.
+func (p *NZBParser) dropDuplicateNames(nzbName string, files []storage.NZBFile) []storage.NZBFile {
+	type key struct {
+		name string
+		size int64
+	}
+	keep := make(map[key]int, len(files))
+	for i, f := range files {
+		k := key{strings.ToLower(f.Name), f.Size}
+		j, seen := keep[k]
+		if !seen {
+			keep[k] = i
+			continue
+		}
+		if files[j].FileType != storage.NZBFileTypeMedia && f.FileType == storage.NZBFileTypeMedia {
+			keep[k] = i
+		}
+	}
+	if len(keep) == len(files) {
+		return files
+	}
+	out := make([]storage.NZBFile, 0, len(keep))
+	for i, f := range files {
+		if keep[key{strings.ToLower(f.Name), f.Size}] == i {
+			out = append(out, f)
+			continue
+		}
+		p.logger.Info().
+			Str("nzb", nzbName).
+			Str("file", f.Name).
+			Str("type", string(f.FileType)).
+			Msg("Dropping a second copy of a file")
+	}
+	return out
 }
