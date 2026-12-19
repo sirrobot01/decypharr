@@ -208,23 +208,64 @@ func TestExtensionlessObfuscatedMediaProducesLogicalFile(t *testing.T) {
 	}
 }
 
-func TestProcessMediaRebasesLogicalOffsets(t *testing.T) {
+func TestProcessMediaServesOneCopyOfAReposted(t *testing.T) {
+	// The same video posted twice: the copies must not be joined.
 	first := manifest.File{Filename: "movie.mkv", Number: 1, Groups: []string{"alt.test"}, Segments: []manifest.Segment{{Number: 1, MessageID: "one@example", Bytes: 5}}}
-	second := manifest.File{Filename: "movie.mkv", Number: 2, Groups: []string{"alt.test"}, Segments: []manifest.Segment{{Number: 1, MessageID: "two@example", Bytes: 4}}}
+	second := manifest.File{Filename: "movie.mkv", Number: 2, Groups: []string{"alt.test"}, Segments: []manifest.Segment{{Number: 1, MessageID: "two@example", Bytes: 5}, {Number: 2, MessageID: "three@example", Bytes: 4}}}
 	group := &FileGroup{
 		BaseName: "movie", ActualFilename: "movie.mkv", Type: storage.NZBFileTypeMedia,
-		Files: []manifest.File{first, second}, metadata: &fileAnalysisResult{fileSize: 4, lastFileSize: 3, segmentSize: 4},
+		Files: []manifest.File{first, second}, metadata: &fileAnalysisResult{fileSize: 7, lastFileSize: 7, segmentSize: 4},
 		Groups: map[string]struct{}{"alt.test": {}},
 	}
 	file := (&NZBParser{logger: zerolog.Nop()}).processMediaFile(group, "")
 	if file == nil || len(file.Segments) != 2 {
 		t.Fatalf("processed file = %#v", file)
 	}
-	if got := [2]int64{file.Segments[0].StartOffset, file.Segments[0].EndOffset}; got != [2]int64{0, 3} {
-		t.Fatalf("first logical range = %v", got)
+	if file.Segments[0].MessageID != "two@example" || file.Segments[0].StartOffset != 0 {
+		t.Fatalf("served copy starts with %s at %d, want the complete copy at 0", file.Segments[0].MessageID, file.Segments[0].StartOffset)
 	}
-	if got := [2]int64{file.Segments[1].StartOffset, file.Segments[1].EndOffset}; got != [2]int64{4, 6} {
-		t.Fatalf("second logical range = %v", got)
+	if file.Size != 7 {
+		t.Fatalf("size = %d, want one copy (7)", file.Size)
+	}
+}
+
+func TestGroupingKeepsVideoAndArchiveApart(t *testing.T) {
+	p := &NZBParser{logger: zerolog.Nop()}
+	video := contentResult{file: manifest.File{Filename: "movie.mkv", BaseFilename: "movie", Number: 1}, fileType: storage.NZBFileTypeMedia}
+	vol0 := contentResult{file: manifest.File{Filename: "movie.part1.rar", BaseFilename: "movie", Number: 2}, fileType: storage.NZBFileTypeRar}
+	vol1 := contentResult{file: manifest.File{Filename: "movie.part2.rar", BaseFilename: "movie", Number: 3}, fileType: storage.NZBFileTypeRar}
+	groups := p.groupProcessedFiles([]contentResult{video, vol0, vol1})
+	if len(groups) != 2 {
+		t.Fatalf("group count = %d, want 2", len(groups))
+	}
+	for _, g := range groups {
+		if g.BaseName != "movie" {
+			t.Errorf("group base name = %q, want movie", g.BaseName)
+		}
+		want := 1
+		if g.Type == storage.NZBFileTypeRar {
+			want = 2
+		}
+		if len(g.Files) != want {
+			t.Errorf("%s group has %d files, want %d", g.Type, len(g.Files), want)
+		}
+	}
+}
+
+func TestDropDuplicateNamesPrefersPlainVideo(t *testing.T) {
+	p := &NZBParser{logger: zerolog.Nop()}
+	files := []storage.NZBFile{
+		{Name: "Movie.mkv", Size: 100, FileType: storage.NZBFileTypeRar},
+		{Name: "movie.mkv", Size: 100, FileType: storage.NZBFileTypeMedia},
+		{Name: "movie.mkv", Size: 90, FileType: storage.NZBFileTypeRar},
+		{Name: "extras.mkv", Size: 100, FileType: storage.NZBFileTypeRar},
+	}
+	got := p.dropDuplicateNames("test", files)
+	if len(got) != 3 {
+		t.Fatalf("kept %d files, want 3", len(got))
+	}
+	if got[0].FileType != storage.NZBFileTypeMedia || got[0].Size != 100 {
+		t.Errorf("kept %+v, want the plain video", got[0])
 	}
 }
 
