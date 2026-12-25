@@ -22,10 +22,6 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 	if importReq == nil || importReq.Magnet == nil {
 		return fmt.Errorf("magnet is required")
 	}
-	if importReq.Arr.Name == "" {
-		return fmt.Errorf("arr is required")
-	}
-
 	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), func() error {
 		// qBittorrent treats adding an existing hash as an idempotent success.
 		// Check again inside the singleflight call so concurrent requests cannot
