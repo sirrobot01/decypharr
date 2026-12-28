@@ -83,3 +83,70 @@ func TestThrottledValidationKeepsTheLink(t *testing.T) {
 		})
 	}
 }
+
+// refusingCDN answers with status until healthy is set.
+func refusingCDN(t *testing.T, status int) (cdn *httptest.Server, healthy *atomic.Bool) {
+	healthy = &atomic.Bool{}
+	cdn = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(status)
+		}
+	}))
+	t.Cleanup(cdn.Close)
+	return cdn, healthy
+}
+
+func TestRefusedLinkIsNotRememberedOrReplacedEveryTime(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			cdn, healthy := refusingCDN(t, status)
+			client := &mintingClient{url: cdn.URL}
+			clients := xsync.NewMap[string, debrid.Client]()
+			clients.Store("provider", client)
+			service := New(clients, nil, nil, nil, cdn.Client(), 0, zerolog.Nop())
+
+			for range 20 {
+				_, err := service.GetLink(t.Context(), linkEntry(), "file.mkv")
+				if linkErr := GetLinkError(err); linkErr == nil || !linkErr.IsPermanent() {
+					t.Fatalf("GetLink() error = %v, want a permanent link error", err)
+				}
+			}
+			if deleted := client.deleted.Load(); deleted != 1 {
+				t.Errorf("replaced the link %d times in 20 reads, want 1", deleted)
+			}
+
+			// The CDN serves the file again: so does the next read.
+			healthy.Store(true)
+			if _, err := service.GetLink(t.Context(), linkEntry(), "file.mkv"); err != nil {
+				t.Fatalf("GetLink() after recovery error = %v", err)
+			}
+		})
+	}
+}
+
+func TestRefusedLinkIsReplacedInTheSameRead(t *testing.T) {
+	refused, _ := refusingCDN(t, http.StatusUnauthorized)
+	fresh, healthy := refusingCDN(t, http.StatusUnauthorized)
+	healthy.Store(true)
+
+	client := &replacingClient{mintingClient: mintingClient{url: refused.URL}, next: fresh.URL}
+	clients := xsync.NewMap[string, debrid.Client]()
+	clients.Store("provider", client)
+	service := New(clients, nil, nil, nil, fresh.Client(), 0, zerolog.Nop())
+
+	link, err := service.GetLink(t.Context(), linkEntry(), "file.mkv")
+	if err != nil || link.DownloadLink != fresh.URL {
+		t.Fatalf("GetLink() = %q, %v, want the new link", link.DownloadLink, err)
+	}
+}
+
+// replacingClient hands out next once its link has been deleted.
+type replacingClient struct {
+	mintingClient
+	next string
+}
+
+func (c *replacingClient) DeleteLink(link types.DownloadLink) error {
+	c.url = c.next
+	return c.mintingClient.DeleteLink(link)
+}
