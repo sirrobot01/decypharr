@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -21,6 +22,9 @@ const (
 	MaxReinsertionAttempt = 3
 	// maxValidatedEntries caps the validated-link memo map (see GetLink).
 	maxValidatedEntries = 8192
+	// replaceInterval is the least time between two replacements of a file's
+	// refused link, so a file that stays gone doesn't spend provider budget.
+	replaceInterval = 10 * time.Minute
 )
 
 var (
@@ -35,7 +39,8 @@ type EntrySaver func(entry *storage.Entry) error
 // Service handles download link fetching and validation.
 // It uses the account-level cache for storing links and only tracks validation state.
 type Service struct {
-	validated      *xsync.Map[string, error]
+	validated      *xsync.Map[string, struct{}]  // links that passed validation
+	replaced       *xsync.Map[string, time.Time] // when a file's refused link was last replaced
 	singleflight   singleflight.Group
 	clients        *xsync.Map[string, debrid.Client]
 	entryRefresher EntryRefresher
@@ -57,7 +62,8 @@ func New(
 	logger zerolog.Logger,
 ) *Service {
 	return &Service{
-		validated:      xsync.NewMap[string, error](),
+		validated:      xsync.NewMap[string, struct{}](),
+		replaced:       xsync.NewMap[string, time.Time](),
 		clients:        clients,
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
@@ -123,20 +129,9 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		return s.handleBadLink(ctx, err, entry, link, attempt)
 	}
 
-	// Is link already validated
-	// Check if we've already validated this link
-	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
-		if validationErr == nil {
-			return link, nil // Already validated successfully
-		}
-		// Previous validation failed - check if we should retry
-		if linkErr := GetLinkError(validationErr); linkErr != nil {
-			if linkErr.ShouldRefetch() {
-				// Invalidate and refetch
-				return s.invalidateAndRefetch(ctx, entry, link, attempt)
-			}
-		}
-		return emptyDownloadLink, validationErr
+	// Only links that passed are remembered: a refusal can be temporary.
+	if _, ok := s.validated.Load(link.DownloadLink); ok {
+		return link, nil
 	}
 
 	// Validate the link
@@ -165,22 +160,41 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 				// The link is fine, so a new one would only spend provider
 				// budget. Nothing is memoised, so the next read checks again.
 				return emptyDownloadLink, linkErr
+			} else if s.mayReplace(entry.InfoHash + ":" + filename) {
+				// A 401 or 404 is as likely an expired link or a CDN host that
+				// lost track of the file as a file that is gone. Try a new link
+				// before giving up on this read.
+				s.logger.Warn().
+					Str("debrid", link.Debrid).
+					Str("file", filename).
+					Str("reason", linkErr.Code).
+					Msg("Download link refused, requesting a new one")
+				if _, err := s.invalidateAndRefetch(ctx, entry, link, attempt); err != nil {
+					return emptyDownloadLink, err
+				}
+				return s.fetchAndValidate(ctx, entry, filename, attempt)
 			}
 		}
+		return emptyDownloadLink, validationErr
 	}
 
-	// Store validation result
 	// Keys are full download URLs and links rotate on refresh/expiry, so cap
 	// the map; resetting merely costs a re-validation per link.
 	if s.validated.Size() > maxValidatedEntries {
 		s.validated.Clear()
 	}
-	s.validated.Store(link.DownloadLink, validationErr)
+	s.validated.Store(link.DownloadLink, struct{}{})
+	return link, nil
+}
 
-	if validationErr == nil {
-		return link, nil
+// mayReplace reports whether a file's refused link may be replaced now, and
+// records that it was. Callers hold the file's singleflight key.
+func (s *Service) mayReplace(key string) bool {
+	if at, ok := s.replaced.Load(key); ok && time.Since(at) < replaceInterval {
+		return false
 	}
-	return emptyDownloadLink, validationErr
+	s.replaced.Store(key, time.Now())
+	return true
 }
 
 func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.Entry, dl types.DownloadLink, attempt int) (types.DownloadLink, error) {
