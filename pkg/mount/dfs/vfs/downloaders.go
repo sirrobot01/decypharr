@@ -158,7 +158,7 @@ func (dls *Downloaders) ensureStreamTracked() {
 		return
 	}
 
-	dls.streamID = dls.manager.TrackStream(dls.item.entry, dls.item.filename, dls.client)
+	dls.streamID = dls.manager.TrackStream(dls.item.refreshEntry(), dls.item.filename, dls.client)
 	dls.streamTracked.Store(true)
 }
 
@@ -1374,7 +1374,7 @@ func (dl *downloader) ensureSession() (manager.StreamReader, error) {
 	if dl.session != nil {
 		return dl.session, nil
 	}
-	s, err := dl.dls.manager.OpenStreamUntrackedForCache(dl.ctx, dl.dls.item.entry, dl.dls.item.filename, dl.offset)
+	s, err := dl.dls.manager.OpenStreamUntrackedForCache(dl.ctx, dl.dls.item.refreshEntry(), dl.dls.item.filename, dl.offset)
 	if err != nil {
 		return nil, err
 	}
@@ -1436,7 +1436,7 @@ func (dl *downloader) streamChunk(start, end int64) (int64, error) {
 	dl.setReadAhead(stream, aheadEnd)
 	// Only NZB sources own disposable decoded extents. Avoid putting even a
 	// no-op acknowledgement/mutex on the HTTP/debrid hot path.
-	if dl.dls.item.entry != nil && dl.dls.item.entry.Protocol == config.ProtocolNZB {
+	if entry := dl.dls.item.entry.Load(); entry != nil && entry.Protocol == config.ProtocolNZB {
 		if acknowledger, ok := stream.(manager.CacheRangeAcknowledger); ok {
 			writer.acknowledge = acknowledger.AcknowledgeCachedRange
 		}
