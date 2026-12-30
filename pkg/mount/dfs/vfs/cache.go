@@ -587,15 +587,16 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	info.ATime = time.Now()
 
 	item = &CacheItem{
-		cache:    c,
-		key:      key,
-		entry:    entry,
-		filename: filename,
-		buf:      buf,
-		metaPath: metaPath,
-		info:     info,
-		logger:   log.Rate(key),
+		cache:     c,
+		key:       key,
+		entryName: entryName,
+		filename:  filename,
+		buf:       buf,
+		metaPath:  metaPath,
+		info:      info,
+		logger:    log.Rate(key),
 	}
+	item.entry.Store(entry)
 
 	item.downloaders.Store(NewDownloaders(c.ctx, c.manager, item, c.config))
 	item.startMetaWriter()
@@ -1008,10 +1009,12 @@ func (c *Cache) GetStats() map[string]any {
 // cache — so this struct only carries the per-item *policy* state
 // (downloaders coordinator, pin/refcounts, metadata persistence).
 type CacheItem struct {
-	cache    *Cache
-	key      string
-	entry    *storage.Entry
-	filename string
+	cache     *Cache
+	key       string
+	entryName string
+	filename  string
+	// entry is what the name last resolved to; see refreshEntry.
+	entry atomic.Pointer[storage.Entry]
 
 	buf      *buffer.Buffer
 	metaPath string
@@ -1034,6 +1037,27 @@ type CacheItem struct {
 
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// refreshEntry looks the item's name up again and returns the entry to stream
+// from. Items are keyed by name and live for as long as a handle is open, so
+// the entry can be deleted and replaced by another one with the same names, or
+// move to another provider, underneath them.
+//
+// It keeps the current entry when the name no longer resolves, so a deletion
+// does not cut off a reader, and when the file now has another size, because
+// its bytes do not belong in this item's buffer.
+func (item *CacheItem) refreshEntry() *storage.Entry {
+	held := item.entry.Load()
+	entry, err := item.cache.manager.GetEntryByName(item.entryName, item.filename)
+	if err != nil || entry == nil {
+		return held
+	}
+	if file, ok := entry.Files[item.filename]; !ok || file.Size != item.info.Size {
+		return held
+	}
+	item.entry.Store(entry)
+	return entry
 }
 
 func (item *CacheItem) startMetaWriter() {
